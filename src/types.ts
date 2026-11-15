@@ -3,6 +3,7 @@ export interface Subscription {
   plan: 'free' | 'premium' | 'monthly' | 'yearly' | 'quarterly' | string | null;
   paymentGateway: 'razorpay' | 'paypal' | string | null;
   transactionId: string | null;
+  subscriptionId?: string | null;
   purchaseDate: string | null;
   expiryDate: string | null;
   billingCountry: string;

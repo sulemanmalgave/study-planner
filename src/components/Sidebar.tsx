@@ -26,6 +26,7 @@ interface SidebarProps {
   activeTab: string;
   setActiveTab: (tab: string) => void;
   profile: UserProfile;
+  isPremium?: boolean;
   onUpgradeClick: () => void;
   isOpen?: boolean;
   onClose?: () => void;
@@ -38,6 +39,7 @@ export default function Sidebar({
   activeTab, 
   setActiveTab, 
   profile, 
+  isPremium: isPremiumProp,
   onUpgradeClick, 
   isOpen, 
   onClose,
@@ -45,7 +47,7 @@ export default function Sidebar({
   onSignIn,
   onSignOut,
 }: SidebarProps) {
-  const isPremium = isEntitlementActive(profile.subscription);
+  const isPremium = typeof isPremiumProp === 'boolean' ? isPremiumProp : isEntitlementActive(profile.subscription);
   const { t, language } = useTranslation();
 
   const menuItems = [

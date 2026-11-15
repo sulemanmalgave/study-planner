@@ -5,15 +5,16 @@
     "initials": "ST",
     "language": "en",
     "subscription": {
-      "subscriptionStatus": "free",
-      "plan": null,
-      "paymentGateway": null,
-      "transactionId": null,
-      "purchaseDate": null,
-      "expiryDate": null,
+      "subscriptionStatus": "premium",
+      "plan": "monthly",
+      "paymentGateway": "paypal",
+      "transactionId": "pay_monthly_1792827598468",
+      "purchaseDate": "2026-10-24T07:39:58.468Z",
+      "expiryDate": "2026-11-23T07:39:58.468Z",
       "billingCountry": "US",
-      "paymentProvider": null,
-      "paymentId": null
+      "type": "monthly",
+      "paymentProvider": "paypal",
+      "paymentId": "pay_monthly_1792827598468"
     },
     "aiUsage": {
       "operationsCount": 0,

@@ -25,6 +25,7 @@ import {
 } from '../lib/emailAuth';
 import { loadClientState } from '../lib/storage';
 import { detectExistingUserData, executeAtomicMigration } from '../lib/migration';
+import { isEntitlementActive } from '../lib/entitlement';
 import { useTranslation } from '../lib/i18n';
 
 interface AuthScreenProps {
@@ -144,11 +145,10 @@ export default function AuthScreen({
               : 'Account created and study data safely preserved!'
           );
 
-          const hasActiveSub = finalState.profile?.subscription?.subscriptionStatus === 'premium' || 
-            Boolean(existingSummary?.hasActiveSubscription);
-          
+          const hasActiveSub = isEntitlementActive(finalState.profile?.subscription);
+
           setTimeout(() => {
-            onAuthSuccess(user, hasActiveSub, finalState.profile?.subscription);
+            onAuthSuccess(user, hasActiveSub, hasActiveSub ? finalState.profile?.subscription : null);
           }, 350);
         } else {
           // Brand new user sign-up

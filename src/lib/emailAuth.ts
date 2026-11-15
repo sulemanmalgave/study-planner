@@ -11,7 +11,44 @@
  */
 
 import { DatabaseSchema, UserProfile, Subscription } from '../types';
-import { getStoredEntitlement, isEntitlementActive } from './entitlement';
+import { getStoredEntitlement, isEntitlementActive, clearStoredEntitlement } from './entitlement';
+
+const clearWorkspaceCacheOnAccountSwitch = (newUserId?: string | null) => {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') return;
+  try {
+    const prevRaw = localStorage.getItem(AUTH_USER_STORAGE_KEY);
+    const prevParsed = prevRaw ? JSON.parse(prevRaw) : null;
+    const prevUid = prevParsed?.userId || prevParsed?.uid;
+    const stateRaw = localStorage.getItem('studyflow_db_state');
+    const stateParsed = stateRaw ? JSON.parse(stateRaw) : null;
+    const stateUid = stateParsed?.profile?.userId || stateParsed?.profile?.id;
+
+    const switchingRegisteredUsers =
+      (prevUid && prevUid !== newUserId) ||
+      (stateUid && !stateUid.startsWith('anon_') && stateUid !== 'default' && stateUid !== newUserId);
+
+    if (switchingRegisteredUsers) {
+      clearStoredEntitlement();
+      localStorage.removeItem('studyflow_db_state');
+      localStorage.removeItem('studyflow_db_state_backup');
+    } else if (newUserId) {
+      // Clear any untagged or different-user cached entitlement
+      const entRaw = localStorage.getItem('studyflow_premium_entitlement');
+      if (entRaw) {
+        try {
+          const entParsed = JSON.parse(entRaw);
+          if (!entParsed?.userId || entParsed.userId !== newUserId) {
+            clearStoredEntitlement();
+          }
+        } catch {
+          clearStoredEntitlement();
+        }
+      }
+    }
+  } catch {
+    // ignore storage access issues
+  }
+};
 
 export const AUTH_USER_STORAGE_KEY = 'studyflow_auth_user';
 export const AUTH_SESSION_STORAGE_KEY = 'studyflow_session_token';
@@ -184,6 +221,8 @@ export async function handleSignUp(
     photoURL: null,
   };
 
+  clearWorkspaceCacheOnAccountSwitch(authUser.userId);
+
   if (data.token) {
     try {
       localStorage.setItem(AUTH_SESSION_STORAGE_KEY, data.token);
@@ -246,6 +285,8 @@ export async function handleSignIn(
     photoURL: null,
   };
 
+  clearWorkspaceCacheOnAccountSwitch(authUser.userId);
+
   if (data.token) {
     try {
       localStorage.setItem(AUTH_SESSION_STORAGE_KEY, data.token);
@@ -280,10 +321,13 @@ export async function checkCurrentAuth(): Promise<AuthResult | null> {
     }
 
     if (!res.ok) {
-      // Transient server/network error or revalidation: preserve cached session
+      if (res.status === 401 || res.status === 403) {
+        return null;
+      }
+      // Transient server error (5xx): preserve cached verified session and user-scoped entitlement
       const cached = getLocalAuthUser();
       if (cached) {
-        const localEntitlement = getStoredEntitlement();
+        const localEntitlement = getStoredEntitlement(cached.userId || cached.uid);
         return {
           user: cached,
           hasActiveSubscription: Boolean(localEntitlement && isEntitlementActive(localEntitlement)),
@@ -328,10 +372,10 @@ export async function checkCurrentAuth(): Promise<AuthResult | null> {
     }
   } catch (err) {
     console.warn('[Native Auth] Non-fatal auth check notice:', err);
-    // Offline or network timeout: preserve cached session
+    // Offline or network timeout: preserve cached verified session
     const cached = getLocalAuthUser();
     if (cached) {
-      const localEntitlement = getStoredEntitlement();
+      const localEntitlement = getStoredEntitlement(cached.userId || cached.uid);
       return {
         user: cached,
         hasActiveSubscription: Boolean(localEntitlement && isEntitlementActive(localEntitlement)),
@@ -451,12 +495,12 @@ export function associateLocalDataWithEmailAccount(
     photoURL: user.photoURL || existingProfile.photoURL || null,
     subscription: existingProfile.subscription || {
       subscriptionStatus: 'free',
-      plan: 'free',
+      plan: null,
       paymentGateway: null,
       transactionId: null,
       purchaseDate: null,
       expiryDate: null,
-      billingCountry: 'GLOBAL',
+      billingCountry: 'US',
     },
   };
 

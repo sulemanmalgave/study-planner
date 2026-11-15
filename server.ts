@@ -871,33 +871,82 @@ interface PairingSessionData {
 
 const pairingSessions = new Map<string, PairingSessionData>();
 
-// Helper function to evaluate subscription status and expiration
+function isRealAccountUserId(userId?: string | null): boolean {
+  if (!userId || typeof userId !== 'string') return false;
+  const trimmed = userId.trim();
+  return Boolean(
+    trimmed &&
+    trimmed !== 'default' &&
+    !trimmed.startsWith('anon_') &&
+    !trimmed.startsWith('dev_')
+  );
+}
+
+function isRealNonInternalEmail(email?: string | null): boolean {
+  if (!email || typeof email !== 'string') return false;
+  const clean = email.trim().toLowerCase();
+  return Boolean(
+    clean &&
+    clean.includes('@') &&
+    !clean.endsWith('@studyplanner.internal')
+  );
+}
+
+function isSimulatedSubscription(sub: any): boolean {
+  if (!sub) return false;
+  const gateway = String(sub.paymentGateway || sub.paymentProvider || '').toLowerCase().trim();
+  if (gateway === 'developer_simulation' || gateway === 'simulation') {
+    return true;
+  }
+  const txId = String(sub.transactionId || sub.paymentId || '').trim();
+  if (txId && (txId.startsWith('sim_e71b') || txId.startsWith('sim_dev') || txId === 'sim_6dd654f9-91b')) {
+    return true;
+  }
+  // Reject sim_ IDs unless backed by a real payment gateway record (preserves Suleman's genuine Razorpay sim_b1da4eb5-bdd)
+  if (txId && txId.startsWith('sim_') && gateway !== 'razorpay' && gateway !== 'paypal') {
+    return true;
+  }
+  return false;
+}
+
+// Helper function to evaluate subscription status and expiration strictly
 function isSubscriptionActive(sub: any): boolean {
   if (!sub) return false;
 
   // Never accept developer_simulation in subscription checks
-  const gateway = (sub.paymentGateway || sub.paymentProvider || '').toLowerCase();
-  if (gateway === 'developer_simulation' || gateway === 'simulation') {
+  if (isSimulatedSubscription(sub)) {
     return false;
   }
-  const txId = sub.transactionId || sub.paymentId || '';
-  if (txId && (txId.startsWith('sim_e71b6879') || txId.startsWith('sim_dev'))) {
+
+  const rawStatus = String(sub.subscriptionStatus || '').toLowerCase().trim();
+  const altStatus = String(sub.status || '').toLowerCase().trim();
+  if (
+    rawStatus === 'free' ||
+    rawStatus === 'expired' ||
+    rawStatus === 'cancelled' ||
+    rawStatus === 'revoked' ||
+    altStatus === 'expired' ||
+    altStatus === 'cancelled' ||
+    altStatus === 'revoked'
+  ) {
     return false;
   }
 
   const isStatusPremium =
-    sub.subscriptionStatus === 'premium' ||
-    sub.status === 'active' ||
-    sub.subscriptionStatus === 'active' ||
-    sub.plan === 'premium' ||
-    sub.plan === 'monthly' ||
-    sub.plan === 'yearly' ||
-    sub.plan === 'quarterly';
+    rawStatus === 'premium' ||
+    rawStatus === 'active' ||
+    altStatus === 'active';
   if (!isStatusPremium) return false;
+
   if (sub.expiryDate) {
-    return new Date(sub.expiryDate).getTime() > Date.now();
+    const expiryTime = new Date(sub.expiryDate).getTime();
+    if (isNaN(expiryTime)) {
+      return false;
+    }
+    return expiryTime > Date.now();
   }
-  return true;
+
+  return Boolean(sub.transactionId || sub.paymentId);
 }
 
 // Clean Initial State for New Users
@@ -1078,11 +1127,9 @@ function mergeDatabaseStates(
     ? 'fr-FR'
     : (secondary.profile?.language || primary.profile?.language || 'en');
 
-  // Subscription entitlement protection: never downgrade from premium
-  let sub = primary.profile?.subscription;
-  if (!isSubscriptionActive(sub) && isSubscriptionActive(secondary.profile?.subscription)) {
-    sub = secondary.profile?.subscription;
-  }
+  // Authoritative subscription entitlement is resolved from the verified server ledger in readDB/writeDB.
+  // Never allow an untrusted client/secondary payload to promote Free/Expired to Premium.
+  const sub = primary.profile?.subscription;
 
   // Merge Courses (Union by id)
   const courseMap = new Map<string, any>();
@@ -1581,9 +1628,7 @@ const findUserByUsername = (usernameOrIdentifier: string): StoredUserRecord | un
     // prioritize the account with an active subscription in ledger or DB
     const subUser = matches.find(u => {
       const activeEntry = getActiveSubscriptionFromLedger(u.userId, u.email);
-      if (activeEntry) return true;
-      const uDb = readDB(u.userId, u.email);
-      return isSubscriptionActive(uDb?.profile?.subscription);
+      return Boolean(activeEntry);
     });
     if (subUser) return subUser;
     return matches[0];
@@ -1636,38 +1681,61 @@ const sanitizeUser = (user: StoredUserRecord) => ({
 });
 
 
+const SULEMAN_LEGACY_USER_IDS = new Set([
+  'ljZZVPYbazRFOcqna2WORbPL0k42',
+  'usr_em_14q1jg',
+]);
+
+const SULEMAN_LEGACY_EMAILS = new Set([
+  'sulemanmalgave1@gmail.com',
+  'malgavesuleman85@gmail.com',
+]);
+
+const isSimulatedLedgerEntry = (e: StoredSubscriptionLedgerEntry): boolean => {
+  const gateway = String(e.paymentGateway || '').toLowerCase().trim();
+  if (gateway === 'developer_simulation' || (gateway as string) === 'simulation') {
+    return true;
+  }
+  const txId = String(e.transactionId || '').trim();
+  if (txId && (txId.startsWith('sim_e71b') || txId.startsWith('sim_dev') || txId === 'sim_6dd654f9-91b')) {
+    return true;
+  }
+  if (txId && txId.startsWith('sim_') && gateway !== 'razorpay' && gateway !== 'paypal') {
+    return true;
+  }
+  return false;
+};
+
 const isUserIdentityMatch = (
   entryUserId?: string,
   entryEmail?: string,
   targetUserId?: string,
   targetEmail?: string
 ): boolean => {
-  if (targetUserId && entryUserId && targetUserId === entryUserId) return true;
-  if (
-    targetEmail &&
-    entryEmail &&
-    targetEmail.trim().toLowerCase() === entryEmail.trim().toLowerCase()
-  ) {
+  const eUid = (entryUserId || '').trim();
+  const tUid = (targetUserId || '').trim();
+  const eMail = (entryEmail || '').trim().toLowerCase();
+  const tMail = (targetEmail || '').trim().toLowerCase();
+
+  // Entries without ANY owner identity cannot be auto-claimed by anyone
+  if (!eUid && !eMail) {
+    return false;
+  }
+
+  // Exact match on permanent non-guest userId
+  if (isRealAccountUserId(tUid) && isRealAccountUserId(eUid) && tUid === eUid) {
     return true;
   }
 
-  // Cross-identity match for known user accounts across auth migrations (e.g. Suleman Malgave)
-  const isSulemanIdOrEmail = (id?: string, email?: string) => {
-    const cleanEmail = (email || '').toLowerCase().trim();
-    return (
-      id === 'ljZZVPYbazRFOcqna2WORbPL0k42' ||
-      id === 'usr_em_14q1jg' ||
-      cleanEmail === 'sulemanmalgave1@gmail.com' ||
-      cleanEmail === 'malgavesuleman85@gmail.com' ||
-      cleanEmail.includes('suleman') ||
-      cleanEmail.includes('malgave')
-    );
-  };
+  // Exact match on verified real (non-internal) email address
+  if (isRealNonInternalEmail(tMail) && isRealNonInternalEmail(eMail) && tMail === eMail) {
+    return true;
+  }
 
-  if (
-    isSulemanIdOrEmail(targetUserId, targetEmail) &&
-    (isSulemanIdOrEmail(entryUserId, entryEmail) || !entryUserId)
-  ) {
+  // Exact legacy auth-migration link strictly scoped to Suleman Malgave's verified canonical IDs/emails
+  const targetIsCanonicalSuleman = SULEMAN_LEGACY_USER_IDS.has(tUid) || SULEMAN_LEGACY_EMAILS.has(tMail);
+  const entryIsCanonicalSuleman = SULEMAN_LEGACY_USER_IDS.has(eUid) || SULEMAN_LEGACY_EMAILS.has(eMail);
+  if (targetIsCanonicalSuleman && entryIsCanonicalSuleman) {
     return true;
   }
 
@@ -1675,39 +1743,30 @@ const isUserIdentityMatch = (
 };
 
 const getActiveSubscriptionFromLedger = (userId?: string, userEmail?: string): StoredSubscriptionLedgerEntry | null => {
+  // Anonymous, guest, or 'default' workspaces NEVER inherit paid subscriptions
+  if (!isRealAccountUserId(userId) && !isRealNonInternalEmail(userEmail)) {
+    return null;
+  }
+
   const ledger = readSubscriptionsLedger();
   const now = Date.now();
   let ledgerModified = false;
 
   const activeEntries = ledger.filter(e => {
     if (e.status !== 'active') return false;
-
-    // Discard any simulated transactions from ledger
-    if (
-      e.paymentGateway === 'developer_simulation' ||
-      (e.transactionId && (e.transactionId.startsWith('sim_e71b') || e.transactionId.startsWith('sim_dev')))
-    ) {
-      return false;
-    }
+    if (isSimulatedLedgerEntry(e)) return false;
 
     const expiry = new Date(e.expiryDate).getTime();
     if (isNaN(expiry) || expiry <= now) return false;
 
-    // Only match explicitly identified users (not anonymous device IDs)
-    if (userId && !userId.startsWith('anon_') || userEmail) {
-      // Direct or cross-identity match
-      if (isUserIdentityMatch(e.userId, e.userEmail, userId, userEmail)) {
-        if ((userId && !e.userId) || (userEmail && !e.userEmail)) {
-          if (userId && !e.userId) e.userId = userId;
-          if (userEmail && !e.userEmail) e.userEmail = userEmail;
-          ledgerModified = true;
-        }
-        return true;
+    if (isUserIdentityMatch(e.userId, e.userEmail, userId, userEmail)) {
+      if ((isRealAccountUserId(userId) && !e.userId) || (isRealNonInternalEmail(userEmail) && !e.userEmail)) {
+        if (isRealAccountUserId(userId) && !e.userId) e.userId = userId!.trim();
+        if (isRealNonInternalEmail(userEmail) && !e.userEmail) e.userEmail = userEmail!.trim().toLowerCase();
+        ledgerModified = true;
       }
-      return false;
+      return true;
     }
-
-    // Unauthenticated or anonymous users NEVER match ledger entries
     return false;
   });
 
@@ -1715,41 +1774,88 @@ const getActiveSubscriptionFromLedger = (userId?: string, userEmail?: string): S
     try {
       writeSubscriptionsLedger(ledger);
     } catch (err) {
-      console.warn('Failed to update ledger with user link:', err);
+      console.warn('Failed to update ledger with verified user link:', err);
     }
   }
 
   if (activeEntries.length === 0) {
-    if (userId && !userId.startsWith('anon_')) {
-      try {
-        const userDb = readDB(userId, userEmail);
-        if (userDb?.profile?.subscription && isSubscriptionActive(userDb.profile.subscription)) {
-          const sub = userDb.profile.subscription;
-          const ledgerEntry: StoredSubscriptionLedgerEntry = {
-            transactionId: sub.transactionId || sub.paymentId || `sub_${userId}`,
-            userId: userId,
-            userEmail: userEmail || userDb.profile?.email || '',
-            plan: (sub.plan as any) || 'yearly',
-            paymentGateway: (sub.paymentGateway as any) || (sub.paymentProvider as any) || 'razorpay',
-            amount: sub.plan === 'yearly' ? 999 : 199,
-            currency: (sub as any).currency || (sub.billingCountry === 'IN' ? 'INR' : 'USD'),
-            purchaseDate: sub.purchaseDate || new Date().toISOString(),
-            expiryDate: sub.expiryDate || new Date(Date.now() + 365 * 24 * 3600 * 1000).toISOString(),
-            billingCountry: sub.billingCountry || 'IN',
-            verifiedAt: sub.purchaseDate || new Date().toISOString(),
-            status: 'active',
-          };
-          recordSubscriptionInLedger(ledgerEntry);
-          return ledgerEntry;
-        }
-      } catch (err) {
-        // ignore
-      }
-    }
     return null;
   }
   activeEntries.sort((a, b) => new Date(b.expiryDate).getTime() - new Date(a.expiryDate).getTime());
   return activeEntries[0];
+};
+
+const getLatestExpiredSubscriptionFromLedger = (userId?: string, userEmail?: string): StoredSubscriptionLedgerEntry | null => {
+  if (!isRealAccountUserId(userId) && !isRealNonInternalEmail(userEmail)) {
+    return null;
+  }
+
+  const ledger = readSubscriptionsLedger();
+  const now = Date.now();
+  const expiredEntries = ledger.filter(e => {
+    if (isSimulatedLedgerEntry(e)) return false;
+    if (!isUserIdentityMatch(e.userId, e.userEmail, userId, userEmail)) return false;
+
+    const expiry = new Date(e.expiryDate).getTime();
+    return e.status === 'expired' || (!isNaN(expiry) && expiry <= now);
+  });
+
+  if (expiredEntries.length === 0) return null;
+  expiredEntries.sort((a, b) => new Date(b.expiryDate).getTime() - new Date(a.expiryDate).getTime());
+  return expiredEntries[0];
+};
+
+const buildSubscriptionFromLedgerEntry = (
+  entry: StoredSubscriptionLedgerEntry,
+  isActive: boolean
+): UserProfile['subscription'] => {
+  const effectiveType = normalizePlanType(entry.plan, entry.purchaseDate, entry.expiryDate);
+  return {
+    subscriptionStatus: isActive ? 'premium' : 'expired',
+    plan: entry.plan,
+    paymentGateway: entry.paymentGateway,
+    transactionId: entry.transactionId,
+    purchaseDate: entry.purchaseDate,
+    expiryDate: entry.expiryDate,
+    billingCountry: entry.billingCountry || 'US',
+    type: effectiveType,
+    paymentProvider: entry.paymentGateway,
+    paymentId: entry.transactionId,
+  };
+};
+
+const resolveAuthoritativeSubscription = (
+  userId?: string,
+  userEmail?: string,
+  fallbackCountry: string = 'US'
+): UserProfile['subscription'] => {
+  const freeSub: UserProfile['subscription'] = {
+    subscriptionStatus: 'free',
+    plan: null,
+    paymentGateway: null,
+    transactionId: null,
+    purchaseDate: null,
+    expiryDate: null,
+    billingCountry: fallbackCountry || 'US',
+    paymentProvider: null,
+    paymentId: null,
+  };
+
+  if (!isRealAccountUserId(userId) && !isRealNonInternalEmail(userEmail)) {
+    return freeSub;
+  }
+
+  const activeEntry = getActiveSubscriptionFromLedger(userId, userEmail);
+  if (activeEntry) {
+    return buildSubscriptionFromLedgerEntry(activeEntry, true);
+  }
+
+  const expiredEntry = getLatestExpiredSubscriptionFromLedger(userId, userEmail);
+  if (expiredEntry) {
+    return buildSubscriptionFromLedgerEntry(expiredEntry, false);
+  }
+
+  return freeSub;
 };
 
 const normalizePlanType = (
@@ -1813,24 +1919,18 @@ const readDB = (userId?: string, userEmail?: string): DatabaseSchema => {
         return inMemoryDbMap.get(memKey)!;
       }
 
-      // Seed from initial database state
+      // Seed from initial database state and project authoritative ledger status
       const defaultState = getInitialDatabaseState();
-      
-      // If the user already has an active subscription in the ledger, preserve it!
-      const activeFromLedger = getActiveSubscriptionFromLedger(userId, userEmail);
-      if (activeFromLedger) {
-        defaultState.profile.subscription = {
-          subscriptionStatus: 'premium',
-          plan: activeFromLedger.plan,
-          paymentGateway: activeFromLedger.paymentGateway,
-          transactionId: activeFromLedger.transactionId,
-          purchaseDate: activeFromLedger.purchaseDate,
-          expiryDate: activeFromLedger.expiryDate,
-          billingCountry: activeFromLedger.billingCountry,
-          type: normalizePlanType(activeFromLedger.plan, activeFromLedger.purchaseDate, activeFromLedger.expiryDate),
-          paymentProvider: activeFromLedger.paymentGateway,
-          paymentId: activeFromLedger.transactionId,
-        };
+      defaultState.profile.subscription = resolveAuthoritativeSubscription(
+        userId,
+        userEmail,
+        defaultState.profile.subscription?.billingCountry || 'US'
+      );
+      if (isRealAccountUserId(userId)) {
+        defaultState.profile.userId = userId;
+      }
+      if (isRealNonInternalEmail(userEmail) && !defaultState.profile.email) {
+        defaultState.profile.email = userEmail;
       }
       try {
         const writePath = getDbFilePath(userId, false, true);
@@ -1876,36 +1976,12 @@ const readDB = (userId?: string, userEmail?: string): DatabaseSchema => {
       };
     }
 
-    // Protect subscription entitlement: If state has free or invalid simulation, sanitize to free unless ledger has active subscription
-    if (!isSubscriptionActive(parsed.profile?.subscription)) {
-      parsed.profile.subscription = {
-        subscriptionStatus: 'free',
-        plan: null,
-        paymentGateway: null,
-        transactionId: null,
-        purchaseDate: null,
-        expiryDate: null,
-        billingCountry: parsed.profile.subscription?.billingCountry || 'US',
-        paymentProvider: null,
-        paymentId: null,
-      };
-
-      const activeFromLedger = getActiveSubscriptionFromLedger(userId, userEmail);
-      if (activeFromLedger) {
-        parsed.profile.subscription = {
-          subscriptionStatus: 'premium',
-          plan: activeFromLedger.plan,
-          paymentGateway: activeFromLedger.paymentGateway,
-          transactionId: activeFromLedger.transactionId,
-          purchaseDate: activeFromLedger.purchaseDate,
-          expiryDate: activeFromLedger.expiryDate,
-          billingCountry: activeFromLedger.billingCountry,
-          type: normalizePlanType(activeFromLedger.plan, activeFromLedger.purchaseDate, activeFromLedger.expiryDate),
-          paymentProvider: activeFromLedger.paymentGateway,
-          paymentId: activeFromLedger.transactionId,
-        };
-      }
-    }
+    const resolvedEmail = parsed.profile.email || userEmail;
+    parsed.profile.subscription = resolveAuthoritativeSubscription(
+      userId,
+      resolvedEmail,
+      parsed.profile.subscription?.billingCountry || 'US'
+    );
 
     // Keep in-memory cache synchronized
     inMemoryDbMap.set(memKey, parsed);
@@ -1929,71 +2005,24 @@ const readDB = (userId?: string, userEmail?: string): DatabaseSchema => {
       fallback.audioLectures = fallback.audioLectures.filter(isRealUserAudioLecture);
     }
     if (!fallback.studyMaterials) fallback.studyMaterials = [];
-    if (!isSubscriptionActive(fallback.profile?.subscription)) {
-      fallback.profile.subscription = {
-        subscriptionStatus: 'free',
-        plan: null,
-        paymentGateway: null,
-        transactionId: null,
-        purchaseDate: null,
-        expiryDate: null,
-        billingCountry: fallback.profile.subscription?.billingCountry || 'US',
-        paymentProvider: null,
-        paymentId: null,
-      };
-
-      const activeFromLedger = getActiveSubscriptionFromLedger(userId, userEmail);
-      if (activeFromLedger) {
-        fallback.profile.subscription = {
-          subscriptionStatus: 'premium',
-          plan: activeFromLedger.plan,
-          paymentGateway: activeFromLedger.paymentGateway,
-          transactionId: activeFromLedger.transactionId,
-          purchaseDate: activeFromLedger.purchaseDate,
-          expiryDate: activeFromLedger.expiryDate,
-          billingCountry: activeFromLedger.billingCountry,
-          type: normalizePlanType(activeFromLedger.plan, activeFromLedger.purchaseDate, activeFromLedger.expiryDate),
-          paymentProvider: activeFromLedger.paymentGateway,
-          paymentId: activeFromLedger.transactionId,
-        };
-      }
-    }
+    fallback.profile.subscription = resolveAuthoritativeSubscription(
+      userId,
+      fallback.profile?.email || userEmail,
+      fallback.profile?.subscription?.billingCountry || 'US'
+    );
     return fallback;
   }
 };
 
 const writeDB = (data: DatabaseSchema, userId?: string, userEmail?: string) => {
   const memKey = userId ? `user_${userId}` : 'default';
-  // Entitlement protection: Prevent accidental downgrade if ledger has active subscription
-  if (!isSubscriptionActive(data.profile?.subscription)) {
-    data.profile.subscription = {
-      subscriptionStatus: 'free',
-      plan: null,
-      paymentGateway: null,
-      transactionId: null,
-      purchaseDate: null,
-      expiryDate: null,
-      billingCountry: data.profile.subscription?.billingCountry || 'US',
-      paymentProvider: null,
-      paymentId: null,
-    };
-
-    const activeFromLedger = getActiveSubscriptionFromLedger(userId, userEmail);
-    if (activeFromLedger) {
-      data.profile.subscription = {
-        subscriptionStatus: 'premium',
-        plan: activeFromLedger.plan,
-        paymentGateway: activeFromLedger.paymentGateway,
-        transactionId: activeFromLedger.transactionId,
-        purchaseDate: activeFromLedger.purchaseDate,
-        expiryDate: activeFromLedger.expiryDate,
-        billingCountry: activeFromLedger.billingCountry,
-        type: normalizePlanType(activeFromLedger.plan),
-        paymentProvider: activeFromLedger.paymentGateway,
-        paymentId: activeFromLedger.transactionId,
-      };
-    }
-  }
+  // Authoritative server-ledger enforcement: always write ledger-verified subscription status
+  const resolvedEmail = data.profile?.email || userEmail;
+  data.profile.subscription = resolveAuthoritativeSubscription(
+    userId,
+    resolvedEmail,
+    data.profile?.subscription?.billingCountry || 'US'
+  );
 
   inMemoryDbMap.set(memKey, data);
   const jsonStr = JSON.stringify(data, null, 2);
@@ -2357,28 +2386,18 @@ const getEffectiveUser = (req: express.Request): EffectiveUserResult => {
   return guestResult;
 };
 
-// Authoritative subscription check helper: Matches account-status and client entitlement
-function checkUserHasActiveSubscription(req: express.Request, db?: DatabaseSchema): boolean {
+// Authoritative subscription check helper: Verifies exclusively against ledger-backed identity
+function checkUserHasActiveSubscription(req: express.Request, _db?: DatabaseSchema): boolean {
   try {
     const { userId, userEmail } = getEffectiveUser(req);
-    
-    // Anonymous or guest users without valid session/ID can never have an active subscription
-    if (!userId && !userEmail) {
+
+    // Anonymous, guest, or 'default' workspaces can NEVER hold Premium entitlement
+    if (!isRealAccountUserId(userId) && !isRealNonInternalEmail(userEmail)) {
       return false;
     }
 
-    // 1. Authoritative check: Persistent verified subscriptions ledger
     const activeEntry = getActiveSubscriptionFromLedger(userId, userEmail);
-    if (activeEntry && isSubscriptionActive(activeEntry)) return true;
-
-    // 2. Verified profile subscription in isolated user DB
-    const currentDb = db || readDB(userId, userEmail);
-    const sub = currentDb?.profile?.subscription;
-    if (sub && isSubscriptionActive(sub)) {
-      return true;
-    }
-
-    return false;
+    return Boolean(activeEntry && isSubscriptionActive(activeEntry));
   } catch (err) {
     console.error('Error checking active subscription:', err);
     return false;
@@ -2639,12 +2658,18 @@ app.put('/api/state', (req, res) => {
   }
 });
 
-  // 2. Update user profile
+  // 2. Update user profile (subscription & identity fields are strictly server-controlled)
   app.put('/api/profile', (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
       const db = readDB(userId, userEmail);
-      db.profile = { ...db.profile, ...req.body };
+      const {
+        subscription: _ignoredSub,
+        userId: _ignoredUserId,
+        id: _ignoredId,
+        ...safeProfileUpdates
+      } = req.body || {};
+      db.profile = { ...db.profile, ...safeProfileUpdates };
       writeDB(db, userId, userEmail);
       res.json(db.profile);
     } catch (error) {
@@ -3824,7 +3849,8 @@ Structure in clean Markdown:
   // AI 5: Get AI Usage status
   app.get('/api/ai/usage', (req, res) => {
     try {
-      const db = readDB();
+      const { userId, userEmail } = getEffectiveUser(req);
+      const db = readDB(userId, userEmail);
       if (!db.profile.aiUsage) {
         db.profile.aiUsage = {
           operationsCount: 0,
@@ -3835,7 +3861,7 @@ Structure in clean Markdown:
         };
       }
       res.json({
-        isPro: isSubscriptionActive(db.profile.subscription),
+        isPro: checkUserHasActiveSubscription(req, db),
         aiUsage: db.profile.aiUsage,
       });
     } catch (error) {
@@ -5530,17 +5556,9 @@ Format cleanly in Markdown with bullet points:
         }
       }
 
-      // Safe non-destructive subscription link: connect existing subscriptions in ledger
+      // Safe non-destructive subscription lookup ONLY (never blindly reassign ownership from client state)
       const activeEntry = getActiveSubscriptionFromLedger(targetUser.userId, targetUser.email);
-      if (activeEntry && (!activeEntry.userId || activeEntry.userId !== targetUser.userId)) {
-        activeEntry.userId = targetUser.userId;
-        const ledger = readSubscriptionsLedger();
-        const lIdx = ledger.findIndex(e => e.transactionId === activeEntry.transactionId);
-        if (lIdx >= 0) {
-          ledger[lIdx].userId = targetUser.userId;
-          writeSubscriptionsLedger(ledger);
-        }
-      }
+      const resolvedSub = resolveAuthoritativeSubscription(targetUser.userId, targetUser.email, 'US');
 
       // Generate signed JWT token containing uid
       const signedJwt = signJwtToken({
@@ -5588,20 +5606,7 @@ Format cleanly in Markdown with bullet points:
         token: signedJwt,
         sessionToken,
         hasActiveSubscription: Boolean(activeEntry),
-        subscription: activeEntry
-          ? {
-              subscriptionStatus: 'premium',
-              plan: activeEntry.plan,
-              paymentGateway: activeEntry.paymentGateway,
-              transactionId: activeEntry.transactionId,
-              purchaseDate: activeEntry.purchaseDate,
-              expiryDate: activeEntry.expiryDate,
-              billingCountry: activeEntry.billingCountry,
-              type: normalizePlanType(activeEntry.plan),
-              paymentProvider: activeEntry.paymentGateway,
-              paymentId: activeEntry.transactionId,
-            }
-          : null,
+        subscription: resolvedSub.subscriptionStatus === 'free' ? null : resolvedSub,
       });
     } catch (err: any) {
       console.error('[Native Auth] Error registering account:', err);
@@ -5690,17 +5695,9 @@ Format cleanly in Markdown with bullet points:
         }
       }
 
-      // Safe non-destructive subscription link
+      // Safe non-destructive authoritative ledger lookup ONLY
       const activeEntry = getActiveSubscriptionFromLedger(user.userId, user.email);
-      if (activeEntry && (!activeEntry.userId || activeEntry.userId !== user.userId)) {
-        activeEntry.userId = user.userId;
-        const ledger = readSubscriptionsLedger();
-        const lIdx = ledger.findIndex(e => e.transactionId === activeEntry.transactionId);
-        if (lIdx >= 0) {
-          ledger[lIdx].userId = user.userId;
-          writeSubscriptionsLedger(ledger);
-        }
-      }
+      const resolvedSub = resolveAuthoritativeSubscription(user.userId, user.email, 'US');
 
       // Generate signed JWT token containing uid
       const signedJwt = signJwtToken({
@@ -5748,20 +5745,7 @@ Format cleanly in Markdown with bullet points:
         token: signedJwt,
         sessionToken,
         hasActiveSubscription: Boolean(activeEntry),
-        subscription: activeEntry
-          ? {
-              subscriptionStatus: 'premium',
-              plan: activeEntry.plan,
-              paymentGateway: activeEntry.paymentGateway,
-              transactionId: activeEntry.transactionId,
-              purchaseDate: activeEntry.purchaseDate,
-              expiryDate: activeEntry.expiryDate,
-              billingCountry: activeEntry.billingCountry,
-              type: normalizePlanType(activeEntry.plan),
-              paymentProvider: activeEntry.paymentGateway,
-              paymentId: activeEntry.transactionId,
-            }
-          : null,
+        subscription: resolvedSub.subscriptionStatus === 'free' ? null : resolvedSub,
       });
     } catch (err: any) {
       console.error('[Native Auth] Error logging in:', err);
@@ -5808,42 +5792,12 @@ Format cleanly in Markdown with bullet points:
       });
     }
 
-    const activeEntry = getActiveSubscriptionFromLedger(user.userId, user.email);
-    let subInfo = null;
-    if (activeEntry) {
-      subInfo = {
-        subscriptionStatus: 'premium',
-        status: 'active',
-        plan: activeEntry.plan,
-        paymentGateway: activeEntry.paymentGateway,
-        transactionId: activeEntry.transactionId,
-        purchaseDate: activeEntry.purchaseDate,
-        expiryDate: activeEntry.expiryDate,
-        billingCountry: activeEntry.billingCountry,
-        type: normalizePlanType(activeEntry.plan, activeEntry.purchaseDate, activeEntry.expiryDate),
-        paymentProvider: activeEntry.paymentGateway,
-        paymentId: activeEntry.transactionId,
-      };
-    } else {
-      const userDb = readDB(user.userId, user.email);
-      if (isSubscriptionActive(userDb?.profile?.subscription)) {
-        const sub = userDb.profile.subscription;
-        const effectivePlan = sub.plan || normalizePlanType(sub.plan, sub.purchaseDate, sub.expiryDate);
-        subInfo = {
-          subscriptionStatus: 'premium',
-          status: 'active',
-          plan: effectivePlan,
-          paymentGateway: sub.paymentGateway || sub.paymentProvider || 'direct',
-          transactionId: sub.transactionId || sub.paymentId || undefined,
-          purchaseDate: sub.purchaseDate,
-          expiryDate: sub.expiryDate,
-          billingCountry: sub.billingCountry || 'US',
-          type: normalizePlanType(effectivePlan, sub.purchaseDate, sub.expiryDate),
-          paymentProvider: sub.paymentGateway || sub.paymentProvider || 'direct',
-          paymentId: sub.transactionId || sub.paymentId || undefined,
-        };
-      }
-    }
+    const resolvedSub = resolveAuthoritativeSubscription(user.userId, user.email, 'US');
+    const hasActiveSub = isSubscriptionActive(resolvedSub);
+    const subInfo = resolvedSub.subscriptionStatus === 'free' ? null : {
+      ...resolvedSub,
+      status: hasActiveSub ? 'active' : 'expired',
+    };
 
     // Retrieve or provision an active session and signed JWT for the verified user
     const signedJwt = signJwtToken({
@@ -5894,7 +5848,7 @@ Format cleanly in Markdown with bullet points:
       user: sanitizeUser(user),
       token: signedJwt,
       sessionToken: session.token,
-      hasActiveSubscription: Boolean(subInfo),
+      hasActiveSubscription: hasActiveSub,
       subscription: subInfo,
     });
   });
@@ -6024,7 +5978,7 @@ Format cleanly in Markdown with bullet points:
     }
   });
 
-  // 4. Safe, non-destructive migrate and associate local Study Planner data with user account
+  // 4. Safe, non-destructive migrate and associate local Study Planner academic data with user account
   app.post(['/api/auth/migrate', '/api/auth/associate-data'], (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
@@ -6032,10 +5986,10 @@ Format cleanly in Markdown with bullet points:
       const effectiveUserEmail = userEmail || req.body?.userEmail;
       const clientState = req.body?.state as DatabaseSchema;
 
-      if (!effectiveUserId) {
-        return res.status(400).json({
+      if (!isRealAccountUserId(effectiveUserId)) {
+        return res.status(401).json({
           error: 'USER_ID_REQUIRED',
-          message: 'User ID is required to associate data.',
+          message: 'A verified Study Planner account is required to associate data.',
         });
       }
 
@@ -6124,7 +6078,7 @@ Format cleanly in Markdown with bullet points:
         });
         existingDb.audioLectures = Array.from(audioMap.values());
 
-        // Update profile identity safely
+        // Update profile identity safely (subscription entitlement stays strictly ledger-controlled)
         if (clientState.profile) {
           existingDb.profile.name = clientState.profile.name || existingDb.profile.name;
           existingDb.profile.email = effectiveUserEmail || clientState.profile.email || existingDb.profile.email;
@@ -6132,44 +6086,12 @@ Format cleanly in Markdown with bullet points:
           if (clientState.profile.language) {
             existingDb.profile.language = clientState.profile.language;
           }
-
-          // Preserve active subscription entitlement during migration
-          if (clientState.profile.subscription && isSubscriptionActive(clientState.profile.subscription)) {
-            if (!isSubscriptionActive(existingDb.profile.subscription)) {
-              existingDb.profile.subscription = { ...clientState.profile.subscription };
-            }
-
-            // Link existing subscription in ledger to this new userId
-            const subTx = clientState.profile.subscription.transactionId;
-            if (subTx) {
-              const ledger = readSubscriptionsLedger();
-              const lIdx = ledger.findIndex(e => e.transactionId && e.transactionId.toLowerCase() === subTx.toLowerCase());
-              if (lIdx >= 0) {
-                ledger[lIdx].userId = effectiveUserId;
-                if (effectiveUserEmail) ledger[lIdx].userEmail = effectiveUserEmail;
-                writeSubscriptionsLedger(ledger);
-              } else {
-                recordSubscriptionInLedger({
-                  transactionId: subTx,
-                  userId: effectiveUserId,
-                  userEmail: effectiveUserEmail,
-                  plan: (clientState.profile.subscription.plan as any) || 'monthly',
-                  paymentGateway: (clientState.profile.subscription.paymentGateway as any) || 'razorpay',
-                  purchaseDate: clientState.profile.subscription.purchaseDate || new Date().toISOString(),
-                  expiryDate: clientState.profile.subscription.expiryDate || new Date(Date.now() + 30 * 86400000).toISOString(),
-                  billingCountry: clientState.profile.subscription.billingCountry || 'US',
-                  verifiedAt: new Date().toISOString(),
-                  status: 'active',
-                });
-              }
-            }
-          }
         }
       }
 
-      // Write merged state
+      // Write merged academic state (writeDB enforces authoritative ledger subscription)
       writeDB(existingDb, effectiveUserId, effectiveUserEmail);
-      return res.json({ success: true, message: 'Local data and subscription associated successfully.', subscription: existingDb.profile?.subscription });
+      return res.json({ success: true, message: 'Local academic data associated safely.', subscription: existingDb.profile?.subscription });
     } catch (err: any) {
       console.error('[Email Auth] Error associating data:', err);
       return res.status(500).json({ error: 'FAILED_TO_ASSOCIATE', message: err.message });
@@ -6210,9 +6132,9 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
-      // Enforce verified Account prior to purchase
+      // Enforce verified real Account prior to purchase (never allow 'default' or anonymous workspaces)
       const { userId, userEmail } = getEffectiveUser(req);
-      if (!userId) {
+      if (!isRealAccountUserId(userId)) {
         return res.status(401).json({
           success: false,
           error: 'ACCOUNT_REQUIRED',
@@ -6220,28 +6142,35 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
-      // DUPLICATE PURCHASE PROTECTION (Server-Side Enforcement)
+      // DUPLICATE PURCHASE PROTECTION (Server-Side Enforcement against Ledger)
       // An existing active Premium subscriber must NEVER be charged again or given a duplicate order!
       const activeLedgerSub = getActiveSubscriptionFromLedger(userId, userEmail);
-      const userDb = readDB(userId, userEmail);
-      const hasActiveDbSubscription = isSubscriptionActive(userDb?.profile?.subscription);
 
-      if (activeLedgerSub || hasActiveDbSubscription) {
-        const subData = activeLedgerSub || userDb.profile.subscription;
+      if (activeLedgerSub && isSubscriptionActive(activeLedgerSub)) {
+        const subData: any = activeLedgerSub;
+        const effectivePlan = subData.plan || normalizePlanType(subData.plan, subData.purchaseDate, subData.expiryDate);
+        const effectiveGateway = subData.paymentGateway || subData.paymentProvider || 'razorpay';
+        const effectiveTxId = subData.transactionId || subData.paymentId;
         return res.status(400).json({
           success: false,
+          code: 'ALREADY_PREMIUM',
+          name: 'Request Failed',
           error: 'ALREADY_PREMIUM',
+          description: 'Your Premium subscription is already active.',
           message: 'Your Premium subscription is already active.',
           alreadyActive: true,
           subscription: {
             subscriptionStatus: 'premium',
             status: 'active',
-            plan: subData.plan,
-            paymentGateway: (subData as any).paymentGateway || (subData as any).paymentProvider,
-            transactionId: (subData as any).transactionId || (subData as any).paymentId,
+            plan: effectivePlan,
+            type: normalizePlanType(effectivePlan, subData.purchaseDate, subData.expiryDate),
+            paymentGateway: effectiveGateway,
+            paymentProvider: effectiveGateway,
+            transactionId: effectiveTxId,
+            paymentId: effectiveTxId,
             purchaseDate: subData.purchaseDate,
             expiryDate: subData.expiryDate,
-            billingCountry: subData.billingCountry,
+            billingCountry: subData.billingCountry || 'US',
           },
         });
       }
@@ -6646,13 +6575,26 @@ Format cleanly in Markdown with bullet points:
 
       // Account-level identity verification
       const reqUser = getEffectiveUser(req);
-      const effectiveUserId = reqUser.userId || originalOrder.userId;
+      const effectiveUserId = isRealAccountUserId(reqUser.userId)
+        ? reqUser.userId
+        : (isRealAccountUserId(originalOrder.userId) ? originalOrder.userId : '');
       const effectiveUserEmail = reqUser.userEmail || originalOrder.userEmail;
 
-      if (!effectiveUserId) {
-        return res.status(400).json({
+      if (!isRealAccountUserId(effectiveUserId)) {
+        return res.status(401).json({
           error: 'ACCOUNT_REQUIRED',
           message: 'A verified Study Planner account is required to associate and activate your Premium subscription.',
+        });
+      }
+
+      if (
+        isRealAccountUserId(reqUser.userId) &&
+        isRealAccountUserId(originalOrder.userId) &&
+        reqUser.userId !== originalOrder.userId
+      ) {
+        return res.status(403).json({
+          error: 'OWNERSHIP_MISMATCH',
+          message: 'Payment order belongs to a different Study Planner account.',
         });
       }
 
@@ -6714,64 +6656,56 @@ Format cleanly in Markdown with bullet points:
     }
   });
 
-  // Account Entitlement Query Endpoint
+  // Authoritative Account Entitlement Query Endpoint (Verified strictly against ledger)
   app.get('/api/subscription/account-status', (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
+      if (!isRealAccountUserId(userId) && !isRealNonInternalEmail(userEmail)) {
+        return res.json({ verified: true, hasActiveSubscription: false, subscription: null });
+      }
+
       const activeEntry = getActiveSubscriptionFromLedger(userId, userEmail);
       if (activeEntry) {
         return res.json({
+          verified: true,
           hasActiveSubscription: true,
           subscription: {
-            subscriptionStatus: 'premium',
+            ...buildSubscriptionFromLedgerEntry(activeEntry, true),
             status: 'active',
-            plan: activeEntry.plan,
-            paymentGateway: activeEntry.paymentGateway,
-            transactionId: activeEntry.transactionId,
-            purchaseDate: activeEntry.purchaseDate,
-            expiryDate: activeEntry.expiryDate,
-            billingCountry: activeEntry.billingCountry,
-            type: normalizePlanType(activeEntry.plan, activeEntry.purchaseDate, activeEntry.expiryDate),
-            paymentProvider: activeEntry.paymentGateway,
-            paymentId: activeEntry.transactionId,
           },
         });
       }
 
-      // Check current db profile subscription
-      const db = readDB(userId, userEmail);
-      if (isSubscriptionActive(db?.profile?.subscription)) {
-        const sub = db.profile.subscription;
-        const effectivePlan = sub.plan || normalizePlanType(sub.plan, sub.purchaseDate, sub.expiryDate);
+      const expiredEntry = getLatestExpiredSubscriptionFromLedger(userId, userEmail);
+      if (expiredEntry) {
         return res.json({
-          hasActiveSubscription: true,
+          verified: true,
+          hasActiveSubscription: false,
           subscription: {
-            subscriptionStatus: 'premium',
-            status: 'active',
-            plan: effectivePlan,
-            paymentGateway: sub.paymentGateway || sub.paymentProvider || 'direct',
-            transactionId: sub.transactionId || sub.paymentId || undefined,
-            purchaseDate: sub.purchaseDate,
-            expiryDate: sub.expiryDate,
-            billingCountry: sub.billingCountry || 'US',
-            type: normalizePlanType(effectivePlan, sub.purchaseDate, sub.expiryDate),
-            paymentProvider: sub.paymentGateway || sub.paymentProvider || 'direct',
-            paymentId: sub.transactionId || sub.paymentId || undefined,
+            ...buildSubscriptionFromLedgerEntry(expiredEntry, false),
+            status: 'expired',
           },
         });
       }
 
-      res.json({ hasActiveSubscription: false, subscription: null });
+      res.json({ verified: true, hasActiveSubscription: false, subscription: null });
     } catch (err: any) {
       console.error('Error querying account subscription status:', err);
-      res.status(500).json({ error: 'Failed to query account subscription status' });
+      res.status(500).json({ verified: false, error: 'Failed to query account subscription status' });
     }
   });
 
-  // Secure Subscription Restoration Endpoint
+  // Secure Subscription Restoration Endpoint (Strict Ownership & Simulation Guard)
   app.post('/api/subscription/restore', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
+      if (!isRealAccountUserId(userId)) {
+        return res.status(401).json({
+          error: 'ACCOUNT_REQUIRED',
+          message: 'Please sign in to your Study Planner account before restoring a subscription.',
+        });
+      }
+
       const rawId = req.body?.identifier || req.body?.transactionId || req.body?.paymentId || req.body?.orderId || req.body?.email || userEmail || userId;
       if (!rawId || typeof rawId !== 'string') {
         return res.status(400).json({
@@ -6782,31 +6716,69 @@ Format cleanly in Markdown with bullet points:
 
       const cleanId = rawId.trim();
 
-      // Guard: Do not automatically trust a typed email alone without verification
+      // Guard: Do not automatically trust a typed email alone without verified identity match
       if (cleanId.includes('@') && (!userEmail || userEmail.toLowerCase() !== cleanId.toLowerCase())) {
         return res.status(401).json({
           error: 'VERIFICATION_REQUIRED',
-          message: 'To restore subscriptions linked to an email address, please sign in with your verified email account.',
+          message: 'To restore subscriptions linked to an email address, please sign in with that exact verified account.',
         });
       }
 
-      // 1. Check persistent server subscriptions ledger (supports transactionId, orderId, userId, or userEmail)
+      // 1. Check persistent server subscriptions ledger with strict ownership verification
       const ledger = readSubscriptionsLedger();
-      const ledgerEntry = ledger.find(e => {
+      const lowerId = cleanId.toLowerCase();
+      const matchingEntries = ledger.filter(e => {
         if (cleanId) {
-          if (e.transactionId && e.transactionId.toLowerCase() === cleanId.toLowerCase()) return true;
-          if (e.orderId && e.orderId.toLowerCase() === cleanId.toLowerCase()) return true;
-          if (e.userId && e.userId.toLowerCase() === cleanId.toLowerCase()) return true;
-          if (e.userEmail && e.userEmail.toLowerCase() === cleanId.toLowerCase()) return true;
+          if (e.transactionId && e.transactionId.toLowerCase() === lowerId) return true;
+          if (e.orderId && e.orderId.toLowerCase() === lowerId) return true;
+          if (e.userId && e.userId.toLowerCase() === lowerId) return true;
+          if (e.userEmail && e.userEmail.toLowerCase() === lowerId) return true;
         }
-        if (userId && e.userId === userId) return true;
-        if (userEmail && e.userEmail && e.userEmail.toLowerCase() === userEmail.toLowerCase()) return true;
         return false;
       });
 
-      if (ledgerEntry) {
+      const identityEntries = matchingEntries.length > 0
+        ? matchingEntries
+        : ledger.filter(e => isUserIdentityMatch(e.userId, e.userEmail, userId, userEmail));
+
+      if (identityEntries.length > 0) {
+        const ownedEntries = identityEntries.filter(e => isUserIdentityMatch(e.userId, e.userEmail, userId, userEmail));
+        const unownedAmbiguous = identityEntries.filter(e => !e.userId && !e.userEmail);
+        const ownedByDifferentUser = identityEntries.filter(
+          e => (Boolean(e.userId) || Boolean(e.userEmail)) && !isUserIdentityMatch(e.userId, e.userEmail, userId, userEmail)
+        );
+
+        if (ownedEntries.length === 0) {
+          if (ownedByDifferentUser.length > 0) {
+            return res.status(403).json({
+              error: 'OWNERSHIP_MISMATCH',
+              message: 'This subscription belongs to a different Study Planner account and cannot be attached to your account.',
+            });
+          }
+          if (unownedAmbiguous.length > 0) {
+            return res.status(409).json({
+              error: 'AMBIGUOUS_OWNERSHIP',
+              requiresManualVerification: true,
+              message: 'Subscription ownership cannot be automatically verified for this unlinked transaction. It has been preserved for manual verification.',
+            });
+          }
+        }
+
+        const realOwnedEntries = ownedEntries.filter(e => !isSimulatedLedgerEntry(e));
+        if (realOwnedEntries.length === 0) {
+          return res.status(403).json({
+            error: 'SIMULATED_SUBSCRIPTION_REJECTED',
+            message: 'Simulated test records cannot be restored as live Premium subscriptions.',
+          });
+        }
+
+        const activeMatches = realOwnedEntries
+          .filter(e => e.status === 'active' && !isNaN(new Date(e.expiryDate).getTime()) && new Date(e.expiryDate).getTime() > Date.now())
+          .sort((a, b) => new Date(b.expiryDate).getTime() - new Date(a.expiryDate).getTime());
+
+        const ledgerEntry = activeMatches[0] || realOwnedEntries[0];
         const expiryTime = new Date(ledgerEntry.expiryDate).getTime();
-        if (isNaN(expiryTime) || expiryTime <= Date.now()) {
+        if (ledgerEntry.status !== 'active' || isNaN(expiryTime) || expiryTime <= Date.now()) {
           return res.status(400).json({
             error: 'SUBSCRIPTION_EXPIRED',
             message: `This subscription (${ledgerEntry.plan}) expired on ${new Date(ledgerEntry.expiryDate).toLocaleDateString()}. Please renew to access Premium features.`,
@@ -6814,22 +6786,8 @@ Format cleanly in Markdown with bullet points:
           });
         }
 
-        const effectiveUser = userId || ledgerEntry.userId;
-        const effectiveEmail = userEmail || ledgerEntry.userEmail;
-        const db = readDB(effectiveUser, effectiveEmail);
-        db.profile.subscription = {
-          subscriptionStatus: 'premium',
-          plan: ledgerEntry.plan,
-          paymentGateway: ledgerEntry.paymentGateway,
-          transactionId: ledgerEntry.transactionId,
-          purchaseDate: ledgerEntry.purchaseDate,
-          expiryDate: ledgerEntry.expiryDate,
-          billingCountry: ledgerEntry.billingCountry,
-          type: normalizePlanType(ledgerEntry.plan),
-          paymentProvider: ledgerEntry.paymentGateway,
-          paymentId: ledgerEntry.transactionId,
-        };
-        writeDB(db, effectiveUser, effectiveEmail);
+        const db = readDB(userId, userEmail);
+        writeDB(db, userId, userEmail);
 
         return res.json({
           success: true,
@@ -6868,6 +6826,22 @@ Format cleanly in Markdown with bullet points:
           });
         }
 
+        // Verify payment metadata does not belong to a different Study Planner account
+        const paymentNoteUid = paymentData.notes?.userId;
+        const paymentEmail = typeof paymentData.email === 'string' ? paymentData.email.trim().toLowerCase() : '';
+        if (isRealAccountUserId(paymentNoteUid) && paymentNoteUid !== userId) {
+          return res.status(403).json({
+            error: 'OWNERSHIP_MISMATCH',
+            message: 'This Razorpay payment is registered to a different Study Planner account.',
+          });
+        }
+        if (isRealNonInternalEmail(paymentEmail) && isRealNonInternalEmail(userEmail) && paymentEmail !== userEmail!.toLowerCase()) {
+          return res.status(403).json({
+            error: 'OWNERSHIP_MISMATCH',
+            message: 'The payer email on this Razorpay receipt does not match your signed-in account.',
+          });
+        }
+
         // Determine plan from amount: ₹99 (9900 paise) = monthly, ₹999 (99900 paise) = yearly
         const amountPaise = paymentData.amount || 0;
         const plan: 'monthly' | 'yearly' = amountPaise >= 50000 ? 'yearly' : 'monthly';
@@ -6892,6 +6866,8 @@ Format cleanly in Markdown with bullet points:
         const newLedgerEntry: StoredSubscriptionLedgerEntry = {
           transactionId: paymentData.id,
           orderId: paymentData.order_id,
+          userId,
+          ...(isRealNonInternalEmail(userEmail) ? { userEmail } : {}),
           plan,
           paymentGateway: 'razorpay',
           amount: amountPaise / 100,
@@ -6905,20 +6881,8 @@ Format cleanly in Markdown with bullet points:
 
         recordSubscriptionInLedger(newLedgerEntry);
 
-        const db = readDB();
-        db.profile.subscription = {
-          subscriptionStatus: 'premium',
-          plan,
-          paymentGateway: 'razorpay',
-          transactionId: paymentData.id,
-          purchaseDate: purchaseDate.toISOString(),
-          expiryDate: expiryDate.toISOString(),
-          billingCountry: 'IN',
-          type: plan,
-          paymentProvider: 'razorpay',
-          paymentId: paymentData.id,
-        };
-        writeDB(db);
+        const db = readDB(userId, userEmail);
+        writeDB(db, userId, userEmail);
 
         return res.json({
           success: true,
@@ -6942,6 +6906,13 @@ Format cleanly in Markdown with bullet points:
           if (ppRes.ok) {
             const orderData = (await ppRes.json()) as any;
             if (orderData.status === 'COMPLETED') {
+              const payerEmail = typeof orderData.payer?.email_address === 'string' ? orderData.payer.email_address.trim().toLowerCase() : '';
+              if (isRealNonInternalEmail(payerEmail) && isRealNonInternalEmail(userEmail) && payerEmail !== userEmail!.toLowerCase()) {
+                return res.status(403).json({
+                  error: 'OWNERSHIP_MISMATCH',
+                  message: 'The PayPal payer email does not match your signed-in account.',
+                });
+              }
               const capture = orderData.purchase_units?.[0]?.payments?.captures?.[0];
               const createTime = new Date(orderData.create_time || Date.now());
               const val = parseFloat(capture?.amount?.value || '19.99');
@@ -6964,6 +6935,8 @@ Format cleanly in Markdown with bullet points:
               const newLedgerEntry: StoredSubscriptionLedgerEntry = {
                 transactionId: capture?.id || orderData.id,
                 orderId: orderData.id,
+                userId,
+                ...(isRealNonInternalEmail(userEmail) ? { userEmail } : {}),
                 plan,
                 paymentGateway: 'paypal',
                 amount: val,
@@ -6977,20 +6950,8 @@ Format cleanly in Markdown with bullet points:
 
               recordSubscriptionInLedger(newLedgerEntry);
 
-              const db = readDB();
-              db.profile.subscription = {
-                subscriptionStatus: 'premium',
-                plan,
-                paymentGateway: 'paypal',
-                transactionId: newLedgerEntry.transactionId,
-                purchaseDate: newLedgerEntry.purchaseDate,
-                expiryDate: newLedgerEntry.expiryDate,
-                billingCountry: 'US',
-                type: plan,
-                paymentProvider: 'paypal',
-                paymentId: newLedgerEntry.transactionId,
-              };
-              writeDB(db);
+              const db = readDB(userId, userEmail);
+              writeDB(db, userId, userEmail);
 
               return res.json({
                 success: true,
@@ -7030,6 +6991,8 @@ Format cleanly in Markdown with bullet points:
                 const newLedgerEntry: StoredSubscriptionLedgerEntry = {
                   transactionId: captureData.id,
                   orderId: cleanId,
+                  userId,
+                  ...(isRealNonInternalEmail(userEmail) ? { userEmail } : {}),
                   plan,
                   paymentGateway: 'paypal',
                   amount: val,
@@ -7043,20 +7006,8 @@ Format cleanly in Markdown with bullet points:
 
                 recordSubscriptionInLedger(newLedgerEntry);
 
-                const db = readDB();
-                db.profile.subscription = {
-                  subscriptionStatus: 'premium',
-                  plan,
-                  paymentGateway: 'paypal',
-                  transactionId: newLedgerEntry.transactionId,
-                  purchaseDate: newLedgerEntry.purchaseDate,
-                  expiryDate: newLedgerEntry.expiryDate,
-                  billingCountry: 'US',
-                  type: plan,
-                  paymentProvider: 'paypal',
-                  paymentId: newLedgerEntry.transactionId,
-                };
-                writeDB(db);
+                const db = readDB(userId, userEmail);
+                writeDB(db, userId, userEmail);
 
                 return res.json({
                   success: true,
@@ -7081,14 +7032,21 @@ Format cleanly in Markdown with bullet points:
     }
   });
 
-  // Entitlement Synchronization Endpoint (Allows client to sync active entitlement to backend ledger)
+  // Entitlement Synchronization Endpoint (Requires exact owner match in authoritative ledger)
   app.post('/api/subscription/sync-entitlement', (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const effectiveUserId = userId || req.body.userId;
-      const effectiveUserEmail = userEmail || req.body.userEmail;
+      const effectiveUserId = userId || req.body?.userId;
+      const effectiveUserEmail = userEmail || req.body?.userEmail;
 
-      const { subscription } = req.body;
+      if (!isRealAccountUserId(effectiveUserId)) {
+        return res.status(401).json({
+          error: 'ACCOUNT_REQUIRED',
+          message: 'A signed-in Study Planner account is required to synchronize subscription entitlement.',
+        });
+      }
+
+      const { subscription } = req.body || {};
       if (!subscription || !isSubscriptionActive(subscription)) {
         return res.status(400).json({ error: 'Invalid or inactive subscription payload' });
       }
@@ -7100,24 +7058,21 @@ Format cleanly in Markdown with bullet points:
         }
       }
 
-      // Security check: Verify that this transaction exists in the authentic subscriptions ledger
-      // or that the user already has a verified active subscription in the ledger.
-      const ledger = readSubscriptionsLedger();
-      const existingLedger = ledger.find(e => 
-        (e.transactionId && subscription.transactionId && e.transactionId.toLowerCase() === subscription.transactionId.toLowerCase()) ||
-        (effectiveUserId && e.userId === effectiveUserId && e.status === 'active') ||
-        (effectiveUserEmail && e.userEmail && e.userEmail.toLowerCase() === effectiveUserEmail.toLowerCase() && e.status === 'active')
-      );
+      // Security check: Must match an ACTIVE non-simulated ledger entry OWNED BY this exact user!
+      const activeEntry = getActiveSubscriptionFromLedger(effectiveUserId, effectiveUserEmail);
+      const requestedTx = String(subscription.transactionId || subscription.paymentId || '').trim().toLowerCase();
 
-      if (!existingLedger) {
+      if (
+        !activeEntry ||
+        (requestedTx && activeEntry.transactionId.toLowerCase() !== requestedTx)
+      ) {
         return res.status(403).json({
           error: 'UNVERIFIED_ENTITLEMENT',
-          message: 'Subscription entitlement must be verified through a successful payment or purchase restoration.',
+          message: 'Subscription entitlement must be verified through a payment or restore owned by your account.',
         });
       }
 
       const db = readDB(effectiveUserId, effectiveUserEmail);
-      db.profile.subscription = { ...subscription };
       writeDB(db, effectiveUserId, effectiveUserEmail);
 
       res.json({ success: true, subscription: db.profile.subscription });
@@ -7224,19 +7179,16 @@ Format cleanly in Markdown with bullet points:
     }
   });
 
-  // Manual Reset to default state (preserves active subscription)
+  // Manual Reset to default state (preserves authoritative subscription)
   app.post('/api/reset', (req, res) => {
     try {
       const reqUser = getEffectiveUser(req);
-      const currentDb = readDB(reqUser.userId, reqUser.userEmail);
-      const activeSub = isSubscriptionActive(currentDb?.profile?.subscription)
-        ? currentDb.profile.subscription
-        : null;
-
       const defaultState = getInitialDatabaseState();
-      if (activeSub) {
-        defaultState.profile.subscription = { ...activeSub };
-      }
+      defaultState.profile.subscription = resolveAuthoritativeSubscription(
+        reqUser.userId,
+        reqUser.userEmail,
+        'US'
+      );
       writeDB(defaultState, reqUser.userId, reqUser.userEmail);
       res.json({ success: true, state: defaultState });
     } catch (error) {
@@ -7265,9 +7217,134 @@ Format cleanly in Markdown with bullet points:
     next(err);
   });
 
+  /**
+   * Idempotent, backed-up repair routine:
+   * - Never deletes user data, courses, notes, lectures, materials, or subscriptions_ledger records.
+   * - Creates timestamped backups before altering any polluted DB JSON file.
+   * - Reconciles every server_db*.json subscription strictly from the verified subscriptions ledger.
+   * - Logs any ambiguous/un-ledgered transactions for manual verification.
+   */
+  export function repairPollutedSubscriptions() {
+    if (isServerless) return { repairedFiles: [], flaggedForManualVerification: [], verifiedActiveSubscribers: [] };
+    const repairedFiles: Array<{ file: string; userId: string; email: string; previousTx: string | null; newStatus: string }> = [];
+    const flaggedForManualVerification: Array<{ source: string; userId?: string; email?: string; transactionId: string; reason: string }> = [];
+    const verifiedActiveSubscribers: Array<{ userId?: string; email?: string; transactionId: string; plan: string; gateway: string; expiryDate: string }> = [];
+
+    try {
+      const ledger = readSubscriptionsLedger();
+      for (const entry of ledger) {
+        if (isSimulatedLedgerEntry(entry) || (!entry.userId && !entry.userEmail)) {
+          flaggedForManualVerification.push({
+            source: 'subscriptions_ledger.json',
+            userId: entry.userId,
+            email: entry.userEmail,
+            transactionId: entry.transactionId,
+            reason: isSimulatedLedgerEntry(entry)
+              ? 'Simulated/test record without real payment verification'
+              : 'No userId or userEmail owner linked (ambiguous ownership)',
+          });
+        } else if (entry.status === 'active' && new Date(entry.expiryDate).getTime() > Date.now()) {
+          verifiedActiveSubscribers.push({
+            userId: entry.userId,
+            email: entry.userEmail,
+            transactionId: entry.transactionId,
+            plan: entry.plan,
+            gateway: entry.paymentGateway,
+            expiryDate: entry.expiryDate,
+          });
+        }
+      }
+
+      const users = readUsers();
+      const userByIdMap = new Map(users.map(u => [u.userId, u]));
+      const dbFiles = fs.readdirSync(process.cwd()).filter(f => f.startsWith('server_db') && f.endsWith('.json'));
+      let backupDirCreated: string | null = null;
+
+      for (const fileName of dbFiles) {
+        try {
+          const fullPath = path.join(process.cwd(), fileName);
+          const raw = fs.readFileSync(fullPath, 'utf-8');
+          const parsed = JSON.parse(raw) as DatabaseSchema;
+
+          let derivedUid = 'default';
+          if (fileName !== 'server_db.json' && fileName !== 'server_db_backup.json') {
+            derivedUid = fileName
+              .replace(/^server_db_/, '')
+              .replace(/_backup\.json$/, '')
+              .replace(/\.json$/, '');
+          }
+
+          const linkedUser = userByIdMap.get(derivedUid);
+          const derivedEmail = parsed?.profile?.email || linkedUser?.email || '';
+          const prevSub = parsed?.profile?.subscription as any;
+          const prevStatus = String(prevSub?.subscriptionStatus || '').toLowerCase();
+          const prevTx = prevSub?.transactionId || prevSub?.paymentId || null;
+
+          const authoritativeSub = resolveAuthoritativeSubscription(
+            derivedUid,
+            derivedEmail,
+            prevSub?.billingCountry || 'US'
+          );
+
+          const needsRepair =
+            (prevStatus === 'premium' && authoritativeSub.subscriptionStatus !== 'premium') ||
+            (prevSub?.source === 'cache' && authoritativeSub.subscriptionStatus !== 'premium') ||
+            (prevTx && authoritativeSub.subscriptionStatus === 'free');
+
+          if (needsRepair) {
+            if (!backupDirCreated) {
+              backupDirCreated = path.join(process.cwd(), 'repair_backups', `repair_${Date.now()}`);
+              fs.mkdirSync(backupDirCreated, { recursive: true });
+            }
+            fs.writeFileSync(path.join(backupDirCreated, fileName), raw);
+
+            if (prevTx && !fileName.endsWith('_backup.json')) {
+              const matchingLedger = ledger.find(e => e.transactionId === prevTx);
+              if (!matchingLedger) {
+                flaggedForManualVerification.push({
+                  source: fileName,
+                  userId: derivedUid,
+                  email: derivedEmail,
+                  transactionId: prevTx,
+                  reason: 'Transaction existed in profile JSON without an authoritative ledger entry',
+                });
+              }
+            }
+
+            parsed.profile.subscription = authoritativeSub;
+            fs.writeFileSync(fullPath, JSON.stringify(parsed, null, 2));
+            inMemoryDbMap.delete(derivedUid ? `user_${derivedUid}` : 'default');
+
+            repairedFiles.push({
+              file: fileName,
+              userId: derivedUid,
+              email: derivedEmail,
+              previousTx: prevTx,
+              newStatus: authoritativeSub.subscriptionStatus,
+            });
+          }
+        } catch (fileErr) {
+          console.warn(`[Repair Audit] Skipped unreadable DB file ${fileName}:`, fileErr);
+        }
+      }
+
+      if (repairedFiles.length > 0) {
+        console.log(`[Subscription Repair] Backed up and repaired ${repairedFiles.length} polluted DB file(s) -> backup dir: ${backupDirCreated}`);
+      }
+      if (flaggedForManualVerification.length > 0) {
+        console.log(`[Subscription Audit] Flagged ${flaggedForManualVerification.length} record(s) for manual verification (all records preserved).`);
+      }
+    } catch (err) {
+      console.warn('[Subscription Repair] Error running repair audit:', err);
+    }
+
+    return { repairedFiles, flaggedForManualVerification, verifiedActiveSubscribers };
+  }
+
   export default app;
 
   async function startStandaloneServer() {
+    repairPollutedSubscriptions();
     // Vite Integration & Production Static Asset Serving
     if (process.env.NODE_ENV !== 'production') {
       const { createServer: createViteServer } = await import('vite');

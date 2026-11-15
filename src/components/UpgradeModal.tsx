@@ -28,8 +28,8 @@ import {
   inferPlanInterval
 } from '../lib/paymentConfig';
 import { modalBackdropVariants, modalPanelVariants } from '../lib/animations';
-import { AuthUserProfile } from '../lib/emailAuth';
-import { getStoredEntitlement, isEntitlementActive, saveStoredEntitlement } from '../lib/entitlement';
+import { AuthUserProfile, getAuthHeaders } from '../lib/emailAuth';
+import { getStoredEntitlement, isEntitlementActive, saveStoredEntitlement, isRealUserId } from '../lib/entitlement';
 import EmailAuthCard from './EmailAuthCard';
 import { useTranslation, formatFrDate } from '../lib/i18n';
 
@@ -95,6 +95,8 @@ const safeFetchJson = async (url: string, options?: RequestInit) => {
     formattedError.name = name;
     formattedError.description = desc;
     formattedError.suggestedFix = fix;
+    formattedError.data = data;
+    formattedError.status = response.status;
     throw formattedError;
   }
 
@@ -161,8 +163,9 @@ export default function UpgradeModal({
     };
   }, []);
 
-  // Authoritative entitlement check combining server, prop, profile, and local entitlement
-  const localEntitlement = getStoredEntitlement();
+  const activeUid = authUser?.userId || authUser?.uid;
+  // Strictly user-scoped entitlement evaluation (never reads another user's local entitlement)
+  const localEntitlement = isRealUserId(activeUid) ? getStoredEntitlement(activeUid) : null;
   const effectiveSubscription: Subscription | null = 
     serverSubscription ||
     (isEntitlementActive(subscription) ? subscription! : null) ||
@@ -183,6 +186,11 @@ export default function UpgradeModal({
     saveBillingCountry(newCountryCode);
     setError(null);
   };
+
+  // Clear cached modal serverSubscription whenever signed-in user changes or modal closes
+  useEffect(() => {
+    setServerSubscription(null);
+  }, [activeUid, isOpen]);
 
   // Refresh authoritative status and country detection on mount / open
   useEffect(() => {
@@ -220,20 +228,48 @@ export default function UpgradeModal({
           console.warn('[Payment Config Fetch Error]', err);
         });
 
-      // Query authoritative server-side subscription state
-      const headers: Record<string, string> = {};
-      if (authUser?.uid) headers['x-user-id'] = authUser.uid;
+      // Query authoritative server-side subscription state only for signed-in real users
+      const uid = authUser?.uid || authUser?.userId;
+      if (!isRealUserId(uid)) {
+        setServerSubscription(null);
+        return;
+      }
+      const headers: Record<string, string> = {
+        ...getAuthHeaders(),
+      };
+      if (uid) headers['x-user-id'] = uid;
       if (authUser?.email) headers['x-user-email'] = authUser.email;
 
-      fetch('/api/subscription/account-status', { headers })
+      fetch('/api/subscription/account-status', {
+        credentials: 'include',
+        headers,
+      })
         .then(res => res.json())
         .then(data => {
-          if (data && data.hasActiveSubscription && data.subscription) {
+          if (data && data.hasActiveSubscription && data.subscription && isEntitlementActive(data.subscription)) {
             setServerSubscription(data.subscription);
-            saveStoredEntitlement(data.subscription);
+            saveStoredEntitlement(data.subscription, 'server', {
+              userId: uid,
+              userEmail: authUser?.email || undefined,
+            });
             if (onSuccess) {
               onSuccess(data.subscription);
             }
+          } else if (data && !data.verificationUnavailable) {
+            setServerSubscription(null);
+            saveStoredEntitlement(
+              data?.subscription || {
+                subscriptionStatus: 'free',
+                plan: null,
+                paymentGateway: null,
+                transactionId: null,
+                purchaseDate: null,
+                expiryDate: null,
+                billingCountry: 'US',
+              },
+              'server',
+              { userId: uid, userEmail: authUser?.email || undefined }
+            );
           }
         })
         .catch(err => {
@@ -309,9 +345,13 @@ export default function UpgradeModal({
     provider: 'razorpay' | 'paypal';
   }) => {
     try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (authUser?.uid) {
-        headers['x-user-id'] = authUser.uid;
+      const uid = authUser?.uid || authUser?.userId;
+      const headers: Record<string, string> = {
+        ...getAuthHeaders(),
+        'Content-Type': 'application/json',
+      };
+      if (uid) {
+        headers['x-user-id'] = uid;
       }
       if (authUser?.email) {
         headers['x-user-email'] = authUser.email;
@@ -319,6 +359,7 @@ export default function UpgradeModal({
 
       const data = await safeFetchJson('/api/subscription/verify-payment', {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({
           ...payload,
@@ -326,7 +367,7 @@ export default function UpgradeModal({
           planType: activePlan.id,
           planId: activePlan.id,
           plan: activePlan.id,
-          userId: authUser?.uid,
+          userId: uid,
           userEmail: authUser?.email,
         }),
       });
@@ -427,7 +468,8 @@ export default function UpgradeModal({
             const currentCountry = billingCountryRef.current;
             const currentLang = languageRef.current;
 
-            if (!currentAuth || !currentAuth.uid) {
+            const currentUid = currentAuth?.uid || currentAuth?.userId;
+            if (!currentAuth || !currentUid) {
               setError(
                 currentLang === 'fr-FR'
                   ? 'Veuillez vérifier votre compte ci-dessous avant de procéder au paiement.'
@@ -441,12 +483,16 @@ export default function UpgradeModal({
             setIsLoading(true);
             setError(null);
             try {
-              const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-              if (currentAuth.uid) headers['x-user-id'] = currentAuth.uid;
+              const headers: Record<string, string> = {
+                ...getAuthHeaders(),
+                'Content-Type': 'application/json',
+              };
+              if (currentUid) headers['x-user-id'] = currentUid;
               if (currentAuth.email) headers['x-user-email'] = currentAuth.email;
 
               const orderData = await safeFetchJson('/api/subscription/create-order', {
                 method: 'POST',
+                credentials: 'include',
                 headers,
                 body: JSON.stringify({
                   planType: currentPlan.id,
@@ -454,18 +500,24 @@ export default function UpgradeModal({
                   plan: currentPlan.id,
                   billingCountry: currentCountry,
                   country: currentCountry,
-                  userId: currentAuth.uid,
+                  userId: currentUid,
                   userEmail: currentAuth.email,
                 }),
               });
 
-              if (orderData.alreadyActive) {
+              if (orderData.alreadyActive && isEntitlementActive(orderData.subscription) && isRealUserId(currentUid)) {
+                setError(null);
                 setPaymentSuccessMessage(
                   currentLang === 'fr-FR'
                     ? 'Votre abonnement Premium est déjà actif.'
                     : 'Your Premium subscription is already active.'
                 );
-                if (orderData.subscription && onSuccessRef.current) {
+                setServerSubscription(orderData.subscription);
+                saveStoredEntitlement(orderData.subscription, 'server', {
+                  userId: currentUid,
+                  userEmail: currentAuth.email || undefined,
+                });
+                if (onSuccessRef.current) {
                   onSuccessRef.current(orderData.subscription);
                 }
                 setIsLoading(false);
@@ -475,7 +527,32 @@ export default function UpgradeModal({
               return orderData.orderId;
             } catch (createErr: any) {
               setIsLoading(false);
-              if (createErr.message !== 'AUTH_REQUIRED' && createErr.message !== 'ALREADY_ACTIVE') {
+              const isAlreadyPremium =
+                createErr?.code === 'ALREADY_PREMIUM' ||
+                createErr?.data?.alreadyActive ||
+                createErr?.message === 'ALREADY_ACTIVE' ||
+                (typeof createErr?.message === 'string' && createErr.message.includes('ALREADY_PREMIUM'));
+
+              const existingSub = createErr?.data?.subscription;
+              if (isAlreadyPremium && isEntitlementActive(existingSub) && isRealUserId(currentUid)) {
+                setError(null);
+                setPaymentSuccessMessage(
+                  currentLang === 'fr-FR'
+                    ? 'Votre abonnement Premium est déjà actif.'
+                    : 'Your Premium subscription is already active.'
+                );
+                setServerSubscription(existingSub);
+                saveStoredEntitlement(existingSub, 'server', {
+                  userId: currentUid,
+                  userEmail: currentAuth.email || undefined,
+                });
+                if (onSuccessRef.current) {
+                  onSuccessRef.current(existingSub);
+                }
+                throw new Error('ALREADY_ACTIVE');
+              }
+
+              if (createErr.message !== 'AUTH_REQUIRED') {
                 setError(createErr.message || 'Failed to initiate PayPal order');
               }
               throw createErr;
@@ -488,8 +565,18 @@ export default function UpgradeModal({
             });
           },
           onError: (err: any) => {
-            console.error('[PayPal SDK Error]', err);
             const detailStr = typeof err === 'string' ? err : err?.message || JSON.stringify(err);
+            if (
+              detailStr.includes('ALREADY_ACTIVE') ||
+              detailStr.includes('ALREADY_PREMIUM') ||
+              detailStr.includes('AUTH_REQUIRED') ||
+              detailStr.includes('already active')
+            ) {
+              setError(null);
+              setIsLoading(false);
+              return;
+            }
+            console.error('[PayPal SDK Error]', err);
             setError(languageRef.current === 'fr-FR' ? `Erreur PayPal : ${detailStr}` : `PayPal Checkout Error: ${detailStr}`);
             setIsLoading(false);
           },
@@ -591,9 +678,13 @@ export default function UpgradeModal({
     setPaymentSuccessMessage(null);
 
     try {
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (authUser.uid) {
-        headers['x-user-id'] = authUser.uid;
+      const uid = authUser.uid || authUser.userId;
+      const headers: Record<string, string> = {
+        ...getAuthHeaders(),
+        'Content-Type': 'application/json',
+      };
+      if (uid) {
+        headers['x-user-id'] = uid;
       }
       if (authUser.email) {
         headers['x-user-email'] = authUser.email;
@@ -602,6 +693,7 @@ export default function UpgradeModal({
       // 1. Create order on secure backend (Backend enforces duplicate protection)
       const orderData = await safeFetchJson('/api/subscription/create-order', {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({
           planType: activePlan.id,
@@ -609,19 +701,25 @@ export default function UpgradeModal({
           plan: activePlan.id,
           billingCountry: billingCountry,
           country: billingCountry,
-          userId: authUser.uid,
+          userId: uid,
           userEmail: authUser.email,
         }),
       });
 
       // If backend reports subscription is already active, acknowledge without charging
-      if (orderData.alreadyActive) {
+      if (orderData.alreadyActive && isEntitlementActive(orderData.subscription) && isRealUserId(uid)) {
+        setError(null);
         setPaymentSuccessMessage(
           language === 'fr-FR'
             ? 'Votre abonnement Premium est déjà actif.'
             : 'Your Premium subscription is already active.'
         );
-        if (orderData.subscription && onSuccess) {
+        setServerSubscription(orderData.subscription);
+        saveStoredEntitlement(orderData.subscription, 'server', {
+          userId: uid,
+          userEmail: authUser.email || undefined,
+        });
+        if (onSuccess) {
           onSuccess(orderData.subscription);
         }
         setIsLoading(false);
@@ -673,14 +771,28 @@ export default function UpgradeModal({
       }
     } catch (err: any) {
       console.error('Checkout error:', err);
-      // If error indicates already premium, handle gracefully
-      if (err?.code === 'ALREADY_PREMIUM' || err?.message?.includes('already active')) {
+      // If error indicates already premium, verify payload before syncing authoritative subscription
+      const uid = authUser?.uid || authUser?.userId;
+      const existingSub = err?.data?.subscription;
+      if (
+        (err?.code === 'ALREADY_PREMIUM' || err?.data?.alreadyActive || err?.message?.includes('ALREADY_PREMIUM')) &&
+        isEntitlementActive(existingSub) &&
+        isRealUserId(uid)
+      ) {
         setError(null);
         setPaymentSuccessMessage(
           language === 'fr-FR'
             ? 'Votre abonnement Premium est déjà actif.'
             : 'Your Premium subscription is already active.'
         );
+        setServerSubscription(existingSub);
+        saveStoredEntitlement(existingSub, 'server', {
+          userId: uid,
+          userEmail: authUser?.email || undefined,
+        });
+        if (onSuccess) {
+          onSuccess(existingSub);
+        }
         setIsLoading(false);
         return;
       }

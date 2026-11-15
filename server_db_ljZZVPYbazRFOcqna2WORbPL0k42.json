@@ -10,7 +10,7 @@
       "transactionId": "sim_b1da4eb5-bdd",
       "purchaseDate": "2026-09-04T03:51:54.933Z",
       "expiryDate": "2027-09-04T03:51:54.933Z",
-      "billingCountry": "US",
+      "billingCountry": "IN",
       "type": "yearly",
       "paymentProvider": "razorpay",
       "paymentId": "sim_b1da4eb5-bdd"

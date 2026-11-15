@@ -19,9 +19,11 @@ import QRCode from 'qrcode';
 import { UserProfile, DatabaseSchema } from '../types';
 import { formatFrDate, formatFrTime } from '../lib/i18n';
 import { getAuthHeaders, checkCurrentAuth, AUTH_SESSION_STORAGE_KEY } from '../lib/emailAuth';
+import { isEntitlementActive } from '../lib/entitlement';
 
 interface MobileCompanionViewProps {
   profile: UserProfile;
+  isPremium?: boolean;
   onUpgradeClick: () => void;
   dbState: DatabaseSchema | null;
   onRefreshState: () => void;
@@ -29,14 +31,12 @@ interface MobileCompanionViewProps {
 
 export default function MobileCompanionView({
   profile,
+  isPremium: isPremiumProp,
   onUpgradeClick,
   dbState,
   onRefreshState,
 }: MobileCompanionViewProps) {
-  const isPremium = (
-    (profile.subscription.subscriptionStatus === 'premium' || profile.subscription.plan === 'premium' || profile.subscription.plan === 'monthly' || profile.subscription.plan === 'yearly' || profile.subscription.plan === 'quarterly') &&
-    (!profile.subscription.expiryDate || new Date(profile.subscription.expiryDate).getTime() > Date.now())
-  );
+  const isPremium = typeof isPremiumProp === 'boolean' ? isPremiumProp : isEntitlementActive(profile.subscription);
   const mobileDevice = profile.mobileDevice;
   const isConnected = mobileDevice?.status === 'connected';
 

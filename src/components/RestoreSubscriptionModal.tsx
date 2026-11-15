@@ -4,7 +4,7 @@ import { X, RotateCcw, ShieldCheck, Check, AlertCircle, Loader2, Sparkles, Recei
 import { Subscription } from '../types';
 import { modalBackdropVariants, modalPanelVariants } from '../lib/animations';
 import { getStoredEntitlement, isEntitlementActive, saveStoredEntitlement } from '../lib/entitlement';
-import { AuthUserProfile } from '../lib/emailAuth';
+import { AuthUserProfile, getAuthHeaders } from '../lib/emailAuth';
 import EmailAuthCard from './EmailAuthCard';
 import { useTranslation } from '../lib/i18n';
 
@@ -39,17 +39,21 @@ export default function RestoreSubscriptionModal({
     setSuccessMessage(null);
 
     try {
+      const authHeaders = getAuthHeaders();
+      const uid = authUser.uid || authUser.userId;
       const res = await fetch('/api/subscription/account-status', {
+        credentials: 'include',
         headers: {
-          'x-user-id': authUser.uid,
-          'x-user-email': authUser.email || '',
+          ...authHeaders,
+          ...(uid ? { 'x-user-id': uid } : {}),
+          ...(authUser.email ? { 'x-user-email': authUser.email } : {}),
         },
       });
 
       const data = await res.json();
       if (res.ok && data.hasActiveSubscription && data.subscription) {
         saveStoredEntitlement(data.subscription, 'restored', {
-          userId: authUser.uid,
+          userId: uid,
           userEmail: authUser.email || undefined,
         });
         setSuccessMessage(
@@ -68,20 +72,22 @@ export default function RestoreSubscriptionModal({
       // Check restore endpoint with authenticated headers
       const restoreRes = await fetch('/api/subscription/restore', {
         method: 'POST',
+        credentials: 'include',
         headers: {
+          ...authHeaders,
           'Content-Type': 'application/json',
-          'x-user-id': authUser.uid,
-          'x-user-email': authUser.email || '',
+          ...(uid ? { 'x-user-id': uid } : {}),
+          ...(authUser.email ? { 'x-user-email': authUser.email } : {}),
         },
         body: JSON.stringify({
-          identifier: authUser.uid || authUser.displayName || authUser.name || authUser.email,
+          identifier: uid || authUser.displayName || authUser.name || authUser.email,
         }),
       });
 
       const restoreData = await restoreRes.json();
       if (restoreRes.ok && restoreData.success && restoreData.subscription) {
         saveStoredEntitlement(restoreData.subscription, 'restored', {
-          userId: authUser.uid,
+          userId: uid,
           userEmail: authUser.email || undefined,
         });
         setSuccessMessage(
@@ -98,9 +104,10 @@ export default function RestoreSubscriptionModal({
       }
 
       setError(
-        language === 'fr-FR'
-          ? `Aucun abonnement actif trouvé pour ${authUser.displayName || authUser.name || 'ce compte'}. Si vous disposez de votre référence de paiement, saisissez-la ci-dessous.`
-          : `No active Premium subscription found for ${authUser.displayName || authUser.name || 'this account'}. If you have your Razorpay/PayPal Payment ID, enter it below.`
+        restoreData?.message ||
+          (language === 'fr-FR'
+            ? `Aucun abonnement actif trouvé pour ${authUser.displayName || authUser.name || 'ce compte'}. Si vous disposez de votre référence de paiement, saisissez-la ci-dessous.`
+            : `No active Premium subscription found for ${authUser.displayName || authUser.name || 'this account'}. If you have your Razorpay/PayPal Payment ID, enter it below.`)
       );
     } catch (err: any) {
       console.error('[Account Restore Error]', err);
@@ -115,14 +122,15 @@ export default function RestoreSubscriptionModal({
     }
   };
 
-  // Check local device storage
+  // Check local device storage (strictly scoped to signed-in user)
   const handleDeviceCheck = () => {
     setIsLoading(true);
     setError(null);
     setSuccessMessage(null);
 
     setTimeout(() => {
-      const stored = getStoredEntitlement();
+      const uid = authUser?.uid || authUser?.userId;
+      const stored = uid ? getStoredEntitlement(uid) : null;
       if (stored && isEntitlementActive(stored)) {
         setSuccessMessage(
           language === 'fr-FR'
@@ -137,8 +145,8 @@ export default function RestoreSubscriptionModal({
       } else {
         setError(
           language === 'fr-FR'
-            ? 'Aucun droit Premium actif trouvé sur ce navigateur. Veuillez vous connecter ou saisir votre référence de paiement.'
-            : 'No active Premium entitlement found in this browser. Please sign in or enter your Payment ID.'
+            ? 'Aucun droit Premium actif trouvé pour ce compte sur cet appareil. Veuillez saisir votre référence de paiement.'
+            : 'No active Premium entitlement found for this account on this device. Please enter your Payment ID.'
         );
         setIsLoading(false);
       }
@@ -162,14 +170,17 @@ export default function RestoreSubscriptionModal({
     setSuccessMessage(null);
 
     try {
+      const uid = authUser?.uid || authUser?.userId;
       const headers: Record<string, string> = {
+        ...getAuthHeaders(),
         'Content-Type': 'application/json',
       };
-      if (authUser?.uid) headers['x-user-id'] = authUser.uid;
+      if (uid) headers['x-user-id'] = uid;
       if (authUser?.email) headers['x-user-email'] = authUser.email;
 
       const res = await fetch('/api/subscription/restore', {
         method: 'POST',
+        credentials: 'include',
         headers,
         body: JSON.stringify({ identifier: identifier.trim() }),
       });
@@ -187,7 +198,7 @@ export default function RestoreSubscriptionModal({
 
       if (data.subscription) {
         saveStoredEntitlement(data.subscription, 'restored', {
-          userId: authUser?.uid,
+          userId: uid || authUser?.uid || authUser?.userId,
           userEmail: authUser?.email || undefined,
         });
         setSuccessMessage(

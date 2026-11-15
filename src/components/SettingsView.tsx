@@ -9,6 +9,7 @@ import { isEntitlementActive } from '../lib/entitlement';
 
 interface SettingsViewProps {
   profile: UserProfile;
+  isPremium?: boolean;
   coursesCount: number;
   assignmentsCount: number;
   timetableCount: number;
@@ -26,6 +27,7 @@ interface SettingsViewProps {
 
 export default function SettingsView({
   profile,
+  isPremium: isPremiumProp,
   coursesCount,
   assignmentsCount,
   timetableCount,
@@ -67,8 +69,12 @@ export default function SettingsView({
     }
   };
 
-  const isPremium = isEntitlementActive(profile.subscription);
-  const isExpired = profile.subscription.subscriptionStatus === 'expired';
+  const isPremium = typeof isPremiumProp === 'boolean' ? isPremiumProp : isEntitlementActive(profile.subscription);
+  const expiryMs = profile.subscription?.expiryDate ? new Date(profile.subscription.expiryDate).getTime() : NaN;
+  const isExpired = !isPremium && (
+    profile.subscription.subscriptionStatus === 'expired' ||
+    (Boolean(profile.subscription.expiryDate) && !isNaN(expiryMs) && expiryMs <= Date.now())
+  );
 
   const handleLanguageChange = async (newLang: Language) => {
     setLanguage(newLang);

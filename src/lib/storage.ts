@@ -1,9 +1,9 @@
 import { DatabaseSchema, UserProfile, Course, TimetablePeriod, Assignment, Exam, Note, StudySession, AudioLecture, StudyMaterial } from '../types';
 import { getInitialClientState } from '../defaultState';
-import { getStoredEntitlement, saveStoredEntitlement, reconcileSubscription, isEntitlementActive } from './entitlement';
-import { db, isFirebaseConfigured } from './firebase';
+import { getStoredEntitlement, saveStoredEntitlement, reconcileSubscription, isEntitlementActive, isSimulatedSubscription, isRealUserId } from './entitlement';
+import { auth, db, canSyncToFirestore } from './firebase';
 import { doc, setDoc } from 'firebase/firestore';
-import { getAuthHeaders, getOrCreateAnonymousDeviceId } from './emailAuth';
+import { getAuthHeaders, getLocalAuthUser, getOrCreateAnonymousDeviceId } from './emailAuth';
 
 export const PRIMARY_STORAGE_KEY = 'studyflow_db_state';
 export const BACKUP_STORAGE_KEY = 'studyflow_db_state_backup';
@@ -75,17 +75,14 @@ export function sanitizeSchema(state: any): DatabaseSchema {
   if (!state || typeof state !== 'object') return fallback;
 
   let sub = state.profile?.subscription || fallback.profile.subscription;
-  if (
-    sub &&
-    (sub.paymentGateway === 'developer_simulation' ||
-      (sub as any).paymentProvider === 'developer_simulation' ||
-      (sub.transactionId && sub.transactionId.startsWith('sim_e71b')))
-  ) {
+  if (sub && isSimulatedSubscription(sub)) {
     sub = fallback.profile.subscription;
   }
 
   return {
     profile: {
+      ...(state.profile?.userId ? { userId: state.profile.userId } : {}),
+      ...(state.profile?.id ? { id: state.profile.id } : {}),
       name: state.profile?.name || fallback.profile.name,
       email: state.profile?.email || fallback.profile.email,
       initials: state.profile?.initials || fallback.profile.initials,
@@ -112,20 +109,35 @@ export function sanitizeSchema(state: any): DatabaseSchema {
 
 /**
  * Loads the client database state synchronously from browser storage.
- * Evaluates both primary and backup storage keys to prevent data loss.
+ * Enforces cross-account isolation so another registered user's local cache is never returned.
  */
 export function loadClientState(): DatabaseSchema | null {
   if (typeof window === 'undefined') return null;
 
-  const localEntitlement = getStoredEntitlement();
+  const currentUser = getLocalAuthUser();
+  const currentUid = currentUser?.userId || currentUser?.uid;
+  const localEntitlement = isRealUserId(currentUid) ? getStoredEntitlement(currentUid) : null;
+
+  const isForeignRegisteredState = (parsed: any): boolean => {
+    const stateUid = parsed?.profile?.userId || parsed?.profile?.id;
+    if (!stateUid || stateUid === 'default' || String(stateUid).startsWith('anon_')) {
+      return false;
+    }
+    return Boolean(currentUid && stateUid !== currentUid);
+  };
 
   // 1. Try primary storage key
   try {
     const rawPrimary = localStorage.getItem(PRIMARY_STORAGE_KEY);
     if (rawPrimary) {
       const parsed = JSON.parse(rawPrimary);
+      if (isForeignRegisteredState(parsed)) {
+        return null;
+      }
       const clean = sanitizeSchema(parsed);
-      clean.profile.subscription = reconcileSubscription(clean.profile?.subscription, localEntitlement);
+      if (isRealUserId(currentUid) && !isEntitlementActive(clean.profile?.subscription) && clean.profile?.subscription?.subscriptionStatus !== 'free' && clean.profile?.subscription?.subscriptionStatus !== 'expired' && localEntitlement) {
+        clean.profile.subscription = reconcileSubscription(clean.profile?.subscription, localEntitlement, { expectedUserId: currentUid });
+      }
       // If legacy demo/fake audio lectures were pruned, save clean state back to storage immediately
       if (Array.isArray(parsed.audioLectures) && parsed.audioLectures.length !== clean.audioLectures.length) {
         try {
@@ -144,8 +156,13 @@ export function loadClientState(): DatabaseSchema | null {
     const rawBackup = localStorage.getItem(BACKUP_STORAGE_KEY);
     if (rawBackup) {
       const parsed = JSON.parse(rawBackup);
+      if (isForeignRegisteredState(parsed)) {
+        return null;
+      }
       const clean = sanitizeSchema(parsed);
-      clean.profile.subscription = reconcileSubscription(clean.profile?.subscription, localEntitlement);
+      if (isRealUserId(currentUid) && !isEntitlementActive(clean.profile?.subscription) && clean.profile?.subscription?.subscriptionStatus !== 'free' && clean.profile?.subscription?.subscriptionStatus !== 'expired' && localEntitlement) {
+        clean.profile.subscription = reconcileSubscription(clean.profile?.subscription, localEntitlement, { expectedUserId: currentUid });
+      }
       // Restore primary and backup keys from cleaned backup
       try {
         localStorage.setItem(PRIMARY_STORAGE_KEY, JSON.stringify(clean));
@@ -162,14 +179,18 @@ export function loadClientState(): DatabaseSchema | null {
 
 /**
  * Persists the client database state to durable browser storage (Primary + Backup).
- * Always protects and preserves active subscription entitlement.
  */
 export function saveClientState(state: DatabaseSchema): void {
   if (typeof window === 'undefined' || !state) return;
 
+  const currentUser = getLocalAuthUser();
+  const resolvedUid = state.profile?.userId || state.profile?.id || currentUser?.userId || currentUser?.uid;
+  const resolvedEmail = state.profile?.email || currentUser?.email || undefined;
+
   const clean = sanitizeSchema(state);
-  const localEntitlement = getStoredEntitlement();
-  clean.profile.subscription = reconcileSubscription(clean.profile?.subscription, localEntitlement);
+  if (resolvedUid && !clean.profile.userId) {
+    clean.profile.userId = resolvedUid;
+  }
 
   const jsonStr = JSON.stringify(clean);
 
@@ -188,25 +209,22 @@ export function saveClientState(state: DatabaseSchema): void {
     console.warn('[Storage] Failed to save backup state to localStorage:', e);
   }
 
-  // 3. Dedicated entitlement ledger persistence
-  if (clean.profile?.subscription) {
+  // 3. Dedicated entitlement persistence only when tied to a real authenticated userId
+  if (clean.profile?.subscription && isRealUserId(resolvedUid)) {
     try {
-      saveStoredEntitlement(clean.profile.subscription);
+      saveStoredEntitlement(clean.profile.subscription, 'server', {
+        userId: resolvedUid,
+        userEmail: resolvedEmail,
+      });
     } catch (e) {
       console.warn('[Storage] Failed to save entitlement:', e);
     }
   }
 
-  // 4. Firestore persistence if configured
-  if (isFirebaseConfigured && db) {
+  // 4. Firestore persistence only when Firebase Auth session is active and online
+  if (canSyncToFirestore() && db && auth?.currentUser?.uid) {
     try {
-      const effectiveId = clean.profile?.userId || clean.profile?.id;
-      const authUserId = effectiveId
-        ? effectiveId.replace(/[^a-zA-Z0-9_-]/g, '_')
-        : (clean.profile?.email
-            ? clean.profile.email.replace(/[^a-zA-Z0-9_-]/g, '_')
-            : `anon_${getOrCreateAnonymousDeviceId()}`);
-      setDoc(doc(db, 'workspaces', authUserId), clean, { merge: true }).catch((err) => {
+      setDoc(doc(db, 'workspaces', auth.currentUser.uid), clean, { merge: true }).catch((err) => {
         console.warn('[Firestore] Non-blocking background save notice:', err);
       });
     } catch (fErr) {
@@ -217,7 +235,7 @@ export function saveClientState(state: DatabaseSchema): void {
 
 /**
  * Performs a comprehensive, non-destructive union merge between two database states.
- * Guarantees that neither local nor remote records are discarded.
+ * Uses remote (server) subscription truth when present instead of blind local promotion.
  */
 export function mergeDatabaseStates(
   local: DatabaseSchema | null | undefined,
@@ -229,22 +247,19 @@ export function mergeDatabaseStates(
 
   const cleanLocal = sanitizeSchema(local);
   const cleanRemote = sanitizeSchema(remote);
-  const localEntitlement = getStoredEntitlement();
 
   // 1. Profile Merge
   const profileName = (cleanLocal.profile?.name && cleanLocal.profile.name !== 'Student')
     ? cleanLocal.profile.name
     : (cleanRemote.profile?.name || 'Student');
 
-  const profileEmail = cleanLocal.profile?.email || cleanRemote.profile?.email || '';
+  const profileEmail = cleanRemote.profile?.email || cleanLocal.profile?.email || '';
   const profileInitials = cleanLocal.profile?.initials || cleanRemote.profile?.initials || 'ST';
 
-  // Subscription entitlement: strictly preserve any active subscription
-  let sub = cleanLocal.profile?.subscription;
-  if (!isEntitlementActive(sub) && isEntitlementActive(cleanRemote.profile?.subscription)) {
-    sub = cleanRemote.profile.subscription;
-  }
-  sub = reconcileSubscription(sub, localEntitlement);
+  // Server (`remote`) subscription entitlement is authoritative over unverified local cache
+  const sub = cleanRemote.profile?.subscription
+    ? cleanRemote.profile.subscription
+    : cleanLocal.profile?.subscription;
 
   // 2. Courses (Union by id)
   const courseMap = new Map<string, Course>();
@@ -400,9 +415,10 @@ export async function syncStateWithServer(state: DatabaseSchema): Promise<Databa
     const authHeaders = getAuthHeaders();
     const res = await fetch('/api/state/sync', {
       method: 'POST',
+      credentials: 'include',
       headers: {
-        'Content-Type': 'application/json',
         ...authHeaders,
+        'Content-Type': 'application/json',
       },
       body: JSON.stringify({ state }),
     });
