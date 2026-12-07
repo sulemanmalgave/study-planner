@@ -160,19 +160,26 @@ export default function App() {
         if (!isMounted) return;
         if (authResult?.user) {
           const authUid = authResult.user.userId || authResult.user.uid;
+          const authServerVerified = Boolean(
+            authResult.entitlementVerified !== false && !authResult.verificationUnavailable
+          );
+          const cachedUserEntitlement = getStoredEntitlement(authUid);
           setAuthUser(authResult.user);
 
           const reconciledAuthSub = reconcileSubscription(
             authResult.subscription || null,
-            null,
-            { serverVerified: true, expectedUserId: authUid }
+            cachedUserEntitlement,
+            { serverVerified: authServerVerified, expectedUserId: authUid }
           );
-          saveStoredEntitlement(reconciledAuthSub, 'server', {
-            userId: authUid,
-            userEmail: authResult.user.email || undefined,
-          });
+          // Only overwrite/clear cached entitlement when server verification actually succeeded (never wipe on outage)
+          if (authServerVerified || isEntitlementActive(reconciledAuthSub)) {
+            saveStoredEntitlement(reconciledAuthSub, 'server', {
+              userId: authUid,
+              userEmail: authResult.user.email || undefined,
+            });
+          }
 
-          // Fetch authoritative user database state from server
+          // Fetch authoritative user database state from server BEFORE unlocking UI
           try {
             const res = await fetch('/api/state', {
               credentials: 'include',
@@ -190,15 +197,33 @@ export default function App() {
                 ? mergeDatabaseStates(localState, serverState)
                 : sanitizeSchema(serverState);
 
-              const authoritativeSub = isEntitlementActive(authResult.subscription)
+              let effectiveSub = isEntitlementActive(authResult.subscription)
                 ? authResult.subscription
-                : (serverState.profile?.subscription || authResult.subscription || createFreeSubscription());
+                : (serverState.profile?.subscription || authResult.subscription || null);
+              let effectiveVerified = authServerVerified;
+
+              // If session check didn't carry an active subscription or was unavailable, verify directly against /api/subscription/account-status
+              if (!isEntitlementActive(effectiveSub)) {
+                const detailed = await fetchAccountEntitlementDetailed(authUid, authResult.user.email || undefined);
+                if (detailed.verified && !detailed.unavailable) {
+                  effectiveSub = detailed.subscription;
+                  effectiveVerified = true;
+                } else if (detailed.unavailable) {
+                  effectiveVerified = false;
+                }
+              }
 
               merged.profile.subscription = reconcileSubscription(
-                authoritativeSub,
+                effectiveSub,
                 getStoredEntitlement(authUid),
-                { serverVerified: true, expectedUserId: authUid }
+                { serverVerified: effectiveVerified, expectedUserId: authUid }
               );
+              if (effectiveVerified || isEntitlementActive(merged.profile.subscription)) {
+                saveStoredEntitlement(merged.profile.subscription, 'server', {
+                  userId: authUid,
+                  userEmail: authResult.user.email || undefined,
+                });
+              }
               merged.profile.userId = authUid;
               merged.profile.name = authResult.user.username || authResult.user.name || authResult.user.displayName || merged.profile.name;
               merged.profile.email = authResult.user.email || merged.profile.email;
@@ -279,117 +304,182 @@ export default function App() {
     return () => window.removeEventListener('popstate', handlePopState);
   }, []);
 
+  // Automatically re-verify Premium entitlement when Microsoft Store PWA resumes from background or regains network
+  useEffect(() => {
+    const activeUid = authUser?.userId || authUser?.uid;
+    if (!isRealUserId(activeUid)) return;
+
+    let inFlight = false;
+    const refreshEntitlement = async () => {
+      if (inFlight || document.visibilityState === 'hidden') return;
+      inFlight = true;
+      try {
+        const detailed = await fetchAccountEntitlementDetailed(activeUid, authUser?.email || undefined);
+        if (!detailed.verified || detailed.unavailable) {
+          return;
+        }
+        setDbState((prev) => {
+          if (!prev) return prev;
+          const nextSub = reconcileSubscription(
+            detailed.subscription,
+            getStoredEntitlement(activeUid),
+            { serverVerified: true, expectedUserId: activeUid }
+          );
+          const updated: DatabaseSchema = {
+            ...prev,
+            profile: {
+              ...prev.profile,
+              subscription: nextSub,
+            },
+          };
+          saveClientState(updated);
+          return updated;
+        });
+      } catch {
+        // Preserve current state on transient outage
+      } finally {
+        inFlight = false;
+      }
+    };
+
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        refreshEntitlement();
+      }
+    };
+    const handleOnline = () => {
+      refreshEntitlement();
+    };
+
+    document.addEventListener('visibilitychange', handleVisibility);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, [authUser?.userId, authUser?.uid, authUser?.email]);
+
   const handleAuthSuccess = async (user: AuthUserProfile, hasActiveSubscription?: boolean, subscription?: any) => {
     const authUid = user.userId || user.uid;
-    setAuthUser(user);
-
-    // Inspect current local workspace before clearing/associating
-    const currentLocal = loadClientState();
-    const localUid = currentLocal?.profile?.userId || currentLocal?.profile?.id;
-    const belongsToDifferentRegisteredUser = Boolean(
-      isRealUserId(localUid) && localUid !== authUid
-    );
-
-    if (belongsToDifferentRegisteredUser) {
-      clearStoredEntitlement();
-    }
-
-    const reconciledIncomingSub = reconcileSubscription(
-      subscription || null,
-      null,
-      { serverVerified: true, expectedUserId: authUid }
-    );
-
-    if (isEntitlementActive(reconciledIncomingSub)) {
-      saveStoredEntitlement(reconciledIncomingSub, 'server', {
-        userId: authUid,
-        userEmail: user.email || undefined,
-      });
-    } else {
-      // Clear any leftover active entitlement unless this user genuinely has one on the server
-      const existingForUser = getStoredEntitlement(authUid);
-      if (!existingForUser) {
-        clearStoredEntitlement();
-      }
-    }
-
-    const isAnonymousWorkspace = !localUid || String(localUid).startsWith('anon_') || localUid === 'default';
-    const hasGuestWork = !belongsToDifferentRegisteredUser && isAnonymousWorkspace && hasMeaningfulData(currentLocal);
+    // Keep loading gate active while workspace & authoritative subscription load (prevents Free Plan flash)
+    setIsCheckingSession(true);
 
     try {
-      // Authoritatively fetch user's database state from server using authenticated headers
-      const res = await fetch('/api/state', {
-        credentials: 'include',
-        headers: {
-          ...getAuthHeaders(),
-          'Content-Type': 'application/json',
-          ...(authUid ? { 'x-user-id': authUid } : {}),
-          ...(user.email ? { 'x-user-email': user.email } : {}),
-        },
-      });
+      // Inspect current local workspace before clearing/associating
+      const currentLocal = loadClientState();
+      const localUid = currentLocal?.profile?.userId || currentLocal?.profile?.id;
+      const belongsToDifferentRegisteredUser = Boolean(
+        isRealUserId(localUid) && localUid !== authUid
+      );
 
-      if (res.ok) {
-        const serverData = (await res.json()) as DatabaseSchema;
-        let finalState: DatabaseSchema;
+      if (belongsToDifferentRegisteredUser) {
+        clearStoredEntitlement();
+      }
 
-        if (hasGuestWork) {
-          // First-time signup from anonymous workspace: safely merge guest tasks/notes only (subscription remains server-derived)
-          finalState = mergeDatabaseStates(currentLocal, serverData);
-          await associateLocalDataWithEmailAccount(user, finalState);
-        } else {
-          // Existing account login: load user's own isolated data from server
-          finalState = sanitizeSchema(serverData);
-        }
+      const reconciledIncomingSub = reconcileSubscription(
+        subscription || null,
+        null,
+        { serverVerified: true, expectedUserId: authUid }
+      );
 
-        if (isEntitlementActive(reconciledIncomingSub)) {
-          finalState.profile.subscription = reconciledIncomingSub;
-        } else if (isEntitlementActive(serverData.profile?.subscription)) {
-          finalState.profile.subscription = reconcileSubscription(
-            serverData.profile.subscription,
-            getStoredEntitlement(authUid),
-            { serverVerified: true, expectedUserId: authUid }
-          );
-        } else {
-          const detailed = await fetchAccountEntitlementDetailed(authUid, user.email || undefined);
-          finalState.profile.subscription = reconcileSubscription(
-            detailed.subscription || serverData.profile?.subscription,
-            getStoredEntitlement(authUid),
-            { serverVerified: detailed.verified, expectedUserId: authUid }
-          );
-        }
-
-        saveStoredEntitlement(finalState.profile.subscription, 'server', {
+      if (isEntitlementActive(reconciledIncomingSub)) {
+        saveStoredEntitlement(reconciledIncomingSub, 'server', {
           userId: authUid,
           userEmail: user.email || undefined,
         });
-
-        finalState.profile.name = user.displayName || user.name || finalState.profile.name;
-        finalState.profile.userId = authUid;
-        setDbState(finalState);
-        saveClientState(finalState);
-        return;
+      } else {
+        const existingForUser = getStoredEntitlement(authUid);
+        if (!existingForUser) {
+          clearStoredEntitlement();
+        }
       }
-    } catch (err) {
-      console.warn('[Auth Success] Error loading user workspace state from server:', err);
-    }
 
-    // Fallback ONLY if server is temporarily unreachable
-    const baseState = belongsToDifferentRegisteredUser ? getInitialClientState() : (dbState || getInitialClientState());
-    const next: DatabaseSchema = {
-      ...baseState,
-      profile: {
-        ...baseState.profile,
-        name: user.displayName || user.name || baseState.profile.name,
-        userId: authUid,
-        subscription: reconcileSubscription(
-          subscription,
-          getStoredEntitlement(authUid),
-          { serverVerified: false, expectedUserId: authUid }
-        ),
-      },
-    };
-    setDbState(next);
-    saveClientState(next);
+      const isAnonymousWorkspace = !localUid || String(localUid).startsWith('anon_') || localUid === 'default';
+      const hasGuestWork = !belongsToDifferentRegisteredUser && isAnonymousWorkspace && hasMeaningfulData(currentLocal);
+
+      try {
+        // Authoritatively fetch user's database state from server using authenticated headers
+        const res = await fetch('/api/state', {
+          credentials: 'include',
+          headers: {
+            ...getAuthHeaders(),
+            'Content-Type': 'application/json',
+            ...(authUid ? { 'x-user-id': authUid } : {}),
+            ...(user.email ? { 'x-user-email': user.email } : {}),
+          },
+        });
+
+        if (res.ok) {
+          const serverData = (await res.json()) as DatabaseSchema;
+          let finalState: DatabaseSchema;
+
+          if (hasGuestWork) {
+            // First-time signup from anonymous workspace: safely merge guest tasks/notes only (subscription remains server-derived)
+            finalState = mergeDatabaseStates(currentLocal, serverData);
+            await associateLocalDataWithEmailAccount(user, finalState);
+          } else {
+            // Existing account login: load user's own isolated data from server
+            finalState = sanitizeSchema(serverData);
+          }
+
+          let verifiedForSave = true;
+          if (isEntitlementActive(reconciledIncomingSub)) {
+            finalState.profile.subscription = reconciledIncomingSub;
+          } else if (isEntitlementActive(serverData.profile?.subscription)) {
+            finalState.profile.subscription = reconcileSubscription(
+              serverData.profile.subscription,
+              getStoredEntitlement(authUid),
+              { serverVerified: true, expectedUserId: authUid }
+            );
+          } else {
+            const detailed = await fetchAccountEntitlementDetailed(authUid, user.email || undefined);
+            verifiedForSave = Boolean(detailed.verified && !detailed.unavailable);
+            finalState.profile.subscription = reconcileSubscription(
+              detailed.subscription || serverData.profile?.subscription,
+              getStoredEntitlement(authUid),
+              { serverVerified: verifiedForSave, expectedUserId: authUid }
+            );
+          }
+
+          if (verifiedForSave || isEntitlementActive(finalState.profile.subscription)) {
+            saveStoredEntitlement(finalState.profile.subscription, 'server', {
+              userId: authUid,
+              userEmail: user.email || undefined,
+            });
+          }
+
+          finalState.profile.name = user.displayName || user.name || finalState.profile.name;
+          finalState.profile.userId = authUid;
+          setDbState(finalState);
+          saveClientState(finalState);
+          setAuthUser(user);
+          return;
+        }
+      } catch (err) {
+        console.warn('[Auth Success] Error loading user workspace state from server:', err);
+      }
+
+      // Fallback ONLY if server is temporarily unreachable
+      const baseState = belongsToDifferentRegisteredUser ? getInitialClientState() : (dbState || getInitialClientState());
+      const next: DatabaseSchema = {
+        ...baseState,
+        profile: {
+          ...baseState.profile,
+          name: user.displayName || user.name || baseState.profile.name,
+          userId: authUid,
+          subscription: reconcileSubscription(
+            subscription,
+            getStoredEntitlement(authUid),
+            { serverVerified: false, expectedUserId: authUid }
+          ),
+        },
+      };
+      setDbState(next);
+      saveClientState(next);
+      setAuthUser(user);
+    } finally {
+      setIsCheckingSession(false);
+    }
   };
 
   const handleMigrationSuccess = (user: AuthUserProfile, migratedState: DatabaseSchema) => {
@@ -1256,14 +1346,15 @@ export default function App() {
   };
 
   const handleUpgradeSuccess = (updatedSubscription: Subscription) => {
-    const userDetails = authUser?.uid ? {
-      userId: authUser.uid,
-      userEmail: authUser.email || undefined,
+    const resolvedUid = authUser?.userId || authUser?.uid;
+    const userDetails = resolvedUid ? {
+      userId: resolvedUid,
+      userEmail: authUser?.email || undefined,
     } : undefined;
 
     // 1. Immediately store in dedicated independent entitlement ledger
     saveStoredEntitlement(updatedSubscription, 'payment', userDetails);
-    // 2. Sync to server-side subscriptions_ledger.json
+    // 2. Sync to authoritative server store
     syncEntitlementToBackend(updatedSubscription, userDetails);
     // 3. Update active workspace state
     setDbState(prev => {

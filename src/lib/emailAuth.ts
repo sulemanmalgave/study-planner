@@ -68,6 +68,8 @@ export interface AuthResult {
   token?: string;
   hasActiveSubscription: boolean;
   subscription: Subscription | null;
+  entitlementVerified?: boolean;
+  verificationUnavailable?: boolean;
 }
 
 export const DEVICE_ID_STORAGE_KEY = 'studyflow_device_id';
@@ -300,6 +302,8 @@ export async function handleSignIn(
     token: data.token,
     hasActiveSubscription: Boolean(data.hasActiveSubscription),
     subscription: data.subscription || null,
+    entitlementVerified: data.entitlementVerified !== false && !data.verificationUnavailable,
+    verificationUnavailable: Boolean(data.verificationUnavailable),
   };
 }
 
@@ -332,6 +336,8 @@ export async function checkCurrentAuth(): Promise<AuthResult | null> {
           user: cached,
           hasActiveSubscription: Boolean(localEntitlement && isEntitlementActive(localEntitlement)),
           subscription: localEntitlement || null,
+          entitlementVerified: false,
+          verificationUnavailable: true,
         };
       }
       return null;
@@ -368,11 +374,13 @@ export async function checkCurrentAuth(): Promise<AuthResult | null> {
         token: activeToken || undefined,
         hasActiveSubscription: Boolean(data.hasActiveSubscription),
         subscription: data.subscription || null,
+        entitlementVerified: data.entitlementVerified !== false && !data.verificationUnavailable,
+        verificationUnavailable: Boolean(data.verificationUnavailable),
       };
     }
   } catch (err) {
     console.warn('[Native Auth] Non-fatal auth check notice:', err);
-    // Offline or network timeout: preserve cached verified session
+    // Offline or network timeout: preserve cached verified session without treating as server-verified free
     const cached = getLocalAuthUser();
     if (cached) {
       const localEntitlement = getStoredEntitlement(cached.userId || cached.uid);
@@ -380,6 +388,8 @@ export async function checkCurrentAuth(): Promise<AuthResult | null> {
         user: cached,
         hasActiveSubscription: Boolean(localEntitlement && isEntitlementActive(localEntitlement)),
         subscription: localEntitlement || null,
+        entitlementVerified: false,
+        verificationUnavailable: true,
       };
     }
   }

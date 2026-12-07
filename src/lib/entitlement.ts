@@ -113,6 +113,8 @@ export function getValidExpiryTimestamp(sub?: Subscription | null): number | nul
 /**
  * Validates whether a given subscription/entitlement object is currently active and unexpired.
  * Strictly requires a verified payment reference AND a non-null, validly active future expiryDate.
+ * Supports "cancelled but paid through" until expiryDate, while immediately rejecting
+ * refunded, revoked, suspended, expired, simulated, or free records.
  */
 export function isEntitlementActive(sub?: Subscription | null): boolean {
   if (!sub) return false;
@@ -124,27 +126,37 @@ export function isEntitlementActive(sub?: Subscription | null): boolean {
 
   const rawStatus = (sub.subscriptionStatus || '').toLowerCase().trim();
   const altStatus = ((sub as any).status || '').toLowerCase().trim();
+  const paymentStatus = ((sub as any).paymentStatus || '').toUpperCase().trim();
 
-  // Explicitly free, expired, cancelled, or revoked statuses must NEVER appear active
+  // Explicitly free, expired, refunded, revoked, or suspended statuses must NEVER appear active
   if (
     rawStatus === 'free' ||
     rawStatus === 'expired' ||
-    rawStatus === 'cancelled' ||
+    rawStatus === 'refunded' ||
     rawStatus === 'revoked' ||
+    rawStatus === 'suspended' ||
     altStatus === 'expired' ||
-    altStatus === 'cancelled' ||
-    altStatus === 'revoked'
+    altStatus === 'refunded' ||
+    altStatus === 'revoked' ||
+    altStatus === 'suspended' ||
+    paymentStatus === 'REFUNDED' ||
+    paymentStatus === 'PARTIALLY_REFUNDED' ||
+    paymentStatus === 'REVERSED' ||
+    paymentStatus === 'DECLINED' ||
+    paymentStatus === 'VOIDED'
   ) {
     return false;
   }
 
-  // Must carry an explicit active/premium status (bare plan alone is never sufficient)
-  const isStatusPremium =
+  // Must carry an explicit active, premium, or cancelled-paid-through status
+  const isStatusEntitled =
     rawStatus === 'premium' ||
     rawStatus === 'active' ||
-    altStatus === 'active';
+    rawStatus === 'cancelled' ||
+    altStatus === 'active' ||
+    altStatus === 'cancelled';
 
-  if (!isStatusPremium) return false;
+  if (!isStatusEntitled) return false;
 
   // Must carry a real payment verification reference (transactionId, paymentId, or subscriptionId)
   if (!hasPaymentVerificationReference(sub)) {
@@ -321,9 +333,11 @@ export function reconcileSubscription(
   // 1. Validate fetched user subscription data if it carries a payment verification reference
   if (incomingSub && !isSimulatedSubscription(incomingSub) && incomingHasPaymentRef) {
     if (isEntitlementActive(incomingSub)) {
+      const altStatus = ((incomingSub as any).status || '').toLowerCase().trim();
       return {
         ...incomingSub,
         subscriptionStatus: 'premium',
+        status: altStatus === 'cancelled' ? 'cancelled' : 'active',
       };
     }
 
@@ -332,14 +346,26 @@ export function reconcileSubscription(
       return {
         ...incomingSub,
         subscriptionStatus: 'expired',
+        status: 'expired',
       };
     }
 
     const rawStatus = (incomingSub.subscriptionStatus || '').toLowerCase().trim();
-    if (rawStatus === 'expired' || rawStatus === 'cancelled' || rawStatus === 'revoked') {
+    const altStatus = ((incomingSub as any).status || '').toLowerCase().trim();
+    if (
+      rawStatus === 'expired' ||
+      rawStatus === 'refunded' ||
+      rawStatus === 'revoked' ||
+      rawStatus === 'suspended' ||
+      altStatus === 'expired' ||
+      altStatus === 'refunded' ||
+      altStatus === 'revoked' ||
+      altStatus === 'suspended'
+    ) {
       return {
         ...incomingSub,
         subscriptionStatus: 'expired',
+        status: altStatus || rawStatus,
       };
     }
 

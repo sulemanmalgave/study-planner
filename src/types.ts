@@ -1,11 +1,24 @@
 export interface Subscription {
   subscriptionStatus: 'free' | 'premium' | 'expired';
+  status?: 'active' | 'cancelled' | 'expired' | 'refunded' | 'revoked' | 'suspended' | string | null;
   plan: 'free' | 'premium' | 'monthly' | 'yearly' | 'quarterly' | string | null;
   paymentGateway: 'razorpay' | 'paypal' | string | null;
   transactionId: string | null;
   subscriptionId?: string | null;
+  paypalSubscriptionId?: string | null;
+  orderId?: string | null;
+  captureId?: string | null;
+  billingPlanId?: string | null;
+  payerId?: string | null;
+  payerEmail?: string | null;
+  grossAmount?: number | null;
+  currency?: string | null;
+  paymentStatus?: string | null;
   purchaseDate: string | null;
+  startDate?: string | null;
   expiryDate: string | null;
+  nextBillingDate?: string | null;
+  cancelledAt?: string | null;
   billingCountry: string;
   type?: 'monthly' | 'yearly' | 'quarterly' | string | null; // For legacy compatibility
   paymentProvider?: string | null;
