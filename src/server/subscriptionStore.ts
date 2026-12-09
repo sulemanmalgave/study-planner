@@ -12,23 +12,35 @@ export type CanonicalSubscriptionStatus =
   | 'revoked'
   | 'suspended';
 
+export type EntitlementLifecycleStatus =
+  | 'active'
+  | 'cancelled_paid_through'
+  | 'expired'
+  | 'refunded'
+  | 'reversed'
+  | 'pending'
+  | 'suspended';
+
 export interface CanonicalSubscriptionRecord {
   userId: string;
   userEmail?: string | null;
+  providerCustomerId?: string | null;
   payerId?: string | null;
   payerEmail?: string | null;
   transactionId: string;
   orderId?: string | null;
   captureId?: string | null;
   paypalSubscriptionId?: string | null;
+  razorpaySubscriptionId?: string | null;
   subscriptionId?: string | null;
   billingPlanId?: string | null;
-  paymentGateway: 'paypal' | 'razorpay';
+  paymentGateway: 'paypal' | 'razorpay' | 'microsoft_store';
   plan: 'monthly' | 'quarterly' | 'yearly' | 'premium';
   grossAmount?: number | null;
   currency?: string | null;
   paymentStatus?: string | null;
   subscriptionStatus: CanonicalSubscriptionStatus;
+  entitlementStatus?: EntitlementLifecycleStatus;
   purchaseDate: string;
   startDate?: string | null;
   expiryDate: string;
@@ -45,16 +57,20 @@ export interface PaymentTransactionLockRecord {
   orderId?: string | null;
   captureId?: string | null;
   paypalSubscriptionId?: string | null;
+  razorpaySubscriptionId?: string | null;
+  subscriptionId?: string | null;
   userId: string;
   userEmail?: string | null;
+  providerCustomerId?: string | null;
   payerId?: string | null;
   payerEmail?: string | null;
-  paymentGateway: 'paypal' | 'razorpay';
+  paymentGateway: 'paypal' | 'razorpay' | 'microsoft_store';
   plan: 'monthly' | 'quarterly' | 'yearly' | 'premium';
   grossAmount?: number | null;
   currency?: string | null;
   paymentStatus?: string | null;
   subscriptionStatus: CanonicalSubscriptionStatus;
+  entitlementStatus?: EntitlementLifecycleStatus;
   purchaseDate: string;
   expiryDate: string;
   linkedAt: string;
@@ -67,6 +83,7 @@ export interface PersistentSubscriptionAdapter {
   getSubscriptionByUserId(userId: string): Promise<CanonicalSubscriptionRecord | null>;
   findSubscriptionByEmail(email: string): Promise<CanonicalSubscriptionRecord | null>;
   findTransactionLock(identifier: string): Promise<PaymentTransactionLockRecord | null>;
+  findTransactionLockByEmail(email: string): Promise<PaymentTransactionLockRecord | null>;
   saveSubscription(record: CanonicalSubscriptionRecord): Promise<void>;
   saveTransactionLock(lock: PaymentTransactionLockRecord): Promise<void>;
   mergeWorkspaceSubscription(userId: string, clientSub: Subscription): Promise<void>;
@@ -214,6 +231,9 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
       async findTransactionLock() {
         return null;
       },
+      async findTransactionLockByEmail() {
+        return null;
+      },
       async saveSubscription() {
         // Not configured
       },
@@ -237,13 +257,16 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
     async findSubscriptionByEmail(email: string): Promise<CanonicalSubscriptionRecord | null> {
       const normalized = email.trim().toLowerCase();
       if (!normalized) return null;
-      const snap = await db
-        .collection(SUBSCRIPTIONS_COLLECTION)
-        .where('userEmail', '==', normalized)
-        .limit(5)
-        .get();
-      if (snap.empty) return null;
-      const records = snap.docs.map((d) => d.data() as CanonicalSubscriptionRecord);
+      const [byUserEmail, byPayerEmail] = await Promise.all([
+        db.collection(SUBSCRIPTIONS_COLLECTION).where('userEmail', '==', normalized).limit(5).get(),
+        db.collection(SUBSCRIPTIONS_COLLECTION).where('payerEmail', '==', normalized).limit(5).get(),
+      ]);
+      const seen = new Map<string, CanonicalSubscriptionRecord>();
+      for (const docSnap of [...byUserEmail.docs, ...byPayerEmail.docs]) {
+        seen.set(docSnap.id, docSnap.data() as CanonicalSubscriptionRecord);
+      }
+      const records = Array.from(seen.values());
+      if (records.length === 0) return null;
       records.sort((a, b) => new Date(b.expiryDate || 0).getTime() - new Date(a.expiryDate || 0).getTime());
       return records[0] || null;
     },
@@ -255,10 +278,12 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
         return direct.data() as PaymentTransactionLockRecord;
       }
 
-      const fields: Array<'orderId' | 'captureId' | 'paypalSubscriptionId'> = [
+      const fields: Array<'orderId' | 'captureId' | 'paypalSubscriptionId' | 'razorpaySubscriptionId' | 'subscriptionId'> = [
         'orderId',
         'captureId',
         'paypalSubscriptionId',
+        'razorpaySubscriptionId',
+        'subscriptionId',
       ];
       for (const field of fields) {
         const querySnap = await db
@@ -271,6 +296,22 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
         }
       }
       return null;
+    },
+    async findTransactionLockByEmail(email: string): Promise<PaymentTransactionLockRecord | null> {
+      const normalized = email.trim().toLowerCase();
+      if (!normalized) return null;
+      const [byUserEmail, byPayerEmail] = await Promise.all([
+        db.collection(TRANSACTIONS_COLLECTION).where('userEmail', '==', normalized).limit(5).get(),
+        db.collection(TRANSACTIONS_COLLECTION).where('payerEmail', '==', normalized).limit(5).get(),
+      ]);
+      const seen = new Map<string, PaymentTransactionLockRecord>();
+      for (const docSnap of [...byUserEmail.docs, ...byPayerEmail.docs]) {
+        seen.set(docSnap.id, docSnap.data() as PaymentTransactionLockRecord);
+      }
+      const records = Array.from(seen.values());
+      if (records.length === 0) return null;
+      records.sort((a, b) => new Date(b.expiryDate || 0).getTime() - new Date(a.expiryDate || 0).getTime());
+      return records[0] || null;
     },
     async saveSubscription(record: CanonicalSubscriptionRecord): Promise<void> {
       await db
@@ -364,7 +405,9 @@ export function createMemorySubscriptionAdapter(
       ensureAvailable();
       const normalized = email.trim().toLowerCase();
       const matches = Array.from(subscriptions.values()).filter(
-        (r) => (r.userEmail || '').toLowerCase() === normalized
+        (r) =>
+          (r.userEmail || '').toLowerCase() === normalized ||
+          (r.payerEmail || '').toLowerCase() === normalized
       );
       if (matches.length === 0) return null;
       matches.sort((a, b) => new Date(b.expiryDate).getTime() - new Date(a.expiryDate).getTime());
@@ -381,12 +424,26 @@ export function createMemorySubscriptionAdapter(
           lock.transactionId.toLowerCase() === lower ||
           (lock.orderId && lock.orderId.toLowerCase() === lower) ||
           (lock.captureId && lock.captureId.toLowerCase() === lower) ||
-          (lock.paypalSubscriptionId && lock.paypalSubscriptionId.toLowerCase() === lower)
+          (lock.paypalSubscriptionId && lock.paypalSubscriptionId.toLowerCase() === lower) ||
+          (lock.razorpaySubscriptionId && lock.razorpaySubscriptionId.toLowerCase() === lower) ||
+          (lock.subscriptionId && lock.subscriptionId.toLowerCase() === lower)
         ) {
           return { ...lock };
         }
       }
       return null;
+    },
+    async findTransactionLockByEmail(email: string) {
+      ensureAvailable();
+      const normalized = email.trim().toLowerCase();
+      const matches = Array.from(transactions.values()).filter(
+        (t) =>
+          (t.userEmail || '').toLowerCase() === normalized ||
+          (t.payerEmail || '').toLowerCase() === normalized
+      );
+      if (matches.length === 0) return null;
+      matches.sort((a, b) => new Date(b.expiryDate).getTime() - new Date(a.expiryDate).getTime());
+      return { ...matches[0] };
     },
     async saveSubscription(record: CanonicalSubscriptionRecord) {
       ensureAvailable();
@@ -477,11 +534,40 @@ export function isCanonicalRecordEntitled(
   return expiryMs > nowMs;
 }
 
+export function deriveEntitlementLifecycleStatus(
+  record: Pick<CanonicalSubscriptionRecord, 'subscriptionStatus' | 'paymentStatus' | 'expiryDate'>,
+  nowMs: number = Date.now()
+): EntitlementLifecycleStatus {
+  const status = String(record.subscriptionStatus || '').toLowerCase().trim();
+  const payStatus = String(record.paymentStatus || '').toUpperCase().trim();
+  if (status === 'refunded' || payStatus === 'REFUNDED' || payStatus === 'PARTIALLY_REFUNDED') {
+    return 'refunded';
+  }
+  if (status === 'revoked' || payStatus === 'REVERSED') {
+    return 'reversed';
+  }
+  if (status === 'suspended') {
+    return 'suspended';
+  }
+  if (payStatus === 'PENDING') {
+    return 'pending';
+  }
+  const expiryMs = new Date(record.expiryDate || 0).getTime();
+  if (!Number.isFinite(expiryMs) || expiryMs <= nowMs) {
+    return 'expired';
+  }
+  if (status === 'cancelled') {
+    return 'cancelled_paid_through';
+  }
+  return 'active';
+}
+
 export function toClientSubscription(
   record: CanonicalSubscriptionRecord,
   nowMs: number = Date.now()
 ): Subscription {
   const entitled = isCanonicalRecordEntitled(record, nowMs);
+  const lifecycleStatus = deriveEntitlementLifecycleStatus(record, nowMs);
   const statusLabel = entitled
     ? record.subscriptionStatus === 'cancelled'
       ? 'cancelled'
@@ -493,21 +579,23 @@ export function toClientSubscription(
   return {
     subscriptionStatus: entitled ? 'premium' : 'expired',
     status: statusLabel,
+    entitlementStatus: lifecycleStatus,
     plan: record.plan,
     type: record.plan,
     paymentGateway: record.paymentGateway,
     paymentProvider: record.paymentGateway,
     transactionId: record.transactionId,
     paymentId: record.transactionId,
-    subscriptionId: record.paypalSubscriptionId || record.subscriptionId || null,
+    subscriptionId: record.paypalSubscriptionId || record.razorpaySubscriptionId || record.subscriptionId || null,
     paypalSubscriptionId: record.paypalSubscriptionId || null,
     orderId: record.orderId || null,
     captureId: record.captureId || null,
     billingPlanId: record.billingPlanId || null,
-    payerId: record.payerId || null,
+    payerId: record.payerId || record.providerCustomerId || null,
     payerEmail: record.payerEmail || null,
     grossAmount: typeof record.grossAmount === 'number' ? record.grossAmount : null,
     currency: record.currency || null,
+    paymentStatus: record.paymentStatus || null,
     purchaseDate: record.purchaseDate,
     startDate: record.startDate || record.purchaseDate,
     expiryDate: record.expiryDate,
@@ -642,6 +730,28 @@ export async function findPaymentTransactionLock(
   }
 }
 
+export async function findSubscriptionOrTransactionByEmail(email: string): Promise<{
+  record: CanonicalSubscriptionRecord | null;
+  transactionLock: PaymentTransactionLockRecord | null;
+  unavailable: boolean;
+}> {
+  const adapter = getActiveSubscriptionAdapter();
+  const cleanEmail = (email || '').trim().toLowerCase();
+  if (!adapter.isConfigured || !cleanEmail || !cleanEmail.includes('@')) {
+    return { record: null, transactionLock: null, unavailable: false };
+  }
+  try {
+    const [record, transactionLock] = await Promise.all([
+      adapter.findSubscriptionByEmail(cleanEmail),
+      adapter.findTransactionLockByEmail(cleanEmail),
+    ]);
+    return { record, transactionLock, unavailable: false };
+  } catch (err) {
+    console.warn('[SubscriptionStore] Email lookup failed:', (err as Error)?.message);
+    return { record: null, transactionLock: null, unavailable: true };
+  }
+}
+
 export async function saveVerifiedEntitlement(
   incomingRecord: CanonicalSubscriptionRecord,
   options: { allowStatusTransition?: boolean; nowMs?: number } = {}
@@ -655,20 +765,24 @@ export async function saveVerifiedEntitlement(
   }
 
   const adapter = getActiveSubscriptionAdapter();
-  const nowIso = new Date(options.nowMs ?? Date.now()).toISOString();
+  const nowMs = options.nowMs ?? Date.now();
+  const nowIso = new Date(nowMs).toISOString();
 
   if (!adapter.isConfigured) {
-    const clientSub = toClientSubscription(incomingRecord, options.nowMs ?? Date.now());
+    const clientSub = toClientSubscription(incomingRecord, nowMs);
     return {
       ok: true,
-      record: incomingRecord,
+      record: {
+        ...incomingRecord,
+        entitlementStatus: deriveEntitlementLifecycleStatus(incomingRecord, nowMs),
+      },
       subscription: clientSub,
       duplicate: false,
     };
   }
 
   try {
-    // Check ownership lock across all payment identifiers (transactionId, orderId, captureId, paypalSubscriptionId)
+    // Check ownership lock across all payment identifiers (transactionId, orderId, captureId, paypal/razorpay subscriptionId)
     const candidateIds = Array.from(
       new Set(
         [
@@ -676,6 +790,8 @@ export async function saveVerifiedEntitlement(
           incomingRecord.captureId,
           incomingRecord.orderId,
           incomingRecord.paypalSubscriptionId,
+          incomingRecord.razorpaySubscriptionId,
+          incomingRecord.subscriptionId,
         ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
       )
     );
@@ -695,7 +811,7 @@ export async function saveVerifiedEntitlement(
         code: 'OWNERSHIP_MISMATCH',
         ownerUserId: existingLock.userId,
         message:
-          'This payment transaction is already linked to a different Study Planner account and cannot be attached to another user.',
+          'This payment belongs to a different Study Planner account and cannot be attached to another user.',
       };
     }
 
@@ -725,14 +841,22 @@ export async function saveVerifiedEntitlement(
       verifiedAt: incomingRecord.verifiedAt || nowIso,
       updatedAt: nowIso,
     };
+    mergedRecord.entitlementStatus = deriveEntitlementLifecycleStatus(mergedRecord, nowMs);
 
     const lockRecord: PaymentTransactionLockRecord = {
       transactionId: mergedRecord.transactionId,
       orderId: mergedRecord.orderId || null,
       captureId: mergedRecord.captureId || null,
       paypalSubscriptionId: mergedRecord.paypalSubscriptionId || null,
+      razorpaySubscriptionId: mergedRecord.razorpaySubscriptionId || null,
+      subscriptionId:
+        mergedRecord.paypalSubscriptionId ||
+        mergedRecord.razorpaySubscriptionId ||
+        mergedRecord.subscriptionId ||
+        null,
       userId: mergedRecord.userId,
       userEmail: mergedRecord.userEmail || null,
+      providerCustomerId: mergedRecord.providerCustomerId || null,
       payerId: mergedRecord.payerId || null,
       payerEmail: mergedRecord.payerEmail || null,
       paymentGateway: mergedRecord.paymentGateway,
@@ -741,13 +865,14 @@ export async function saveVerifiedEntitlement(
       currency: mergedRecord.currency || null,
       paymentStatus: mergedRecord.paymentStatus || null,
       subscriptionStatus: mergedRecord.subscriptionStatus,
+      entitlementStatus: mergedRecord.entitlementStatus,
       purchaseDate: mergedRecord.purchaseDate,
       expiryDate: mergedRecord.expiryDate,
       linkedAt: existingLock?.linkedAt || nowIso,
       updatedAt: nowIso,
     };
 
-    const clientSub = toClientSubscription(mergedRecord, options.nowMs ?? Date.now());
+    const clientSub = toClientSubscription(mergedRecord, nowMs);
 
     await adapter.saveTransactionLock(lockRecord);
     await adapter.saveSubscription(mergedRecord);

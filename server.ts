@@ -16,19 +16,33 @@ import {
   CanonicalSubscriptionStatus,
   getAuthoritativeSubscription,
   findPaymentTransactionLock,
+  findSubscriptionOrTransactionByEmail,
   saveVerifiedEntitlement,
   updateSubscriptionByPaymentReference,
   getPersistentStoreStatus,
   isCanonicalRecordEntitled,
+  deriveEntitlementLifecycleStatus,
   toClientSubscription,
 } from './src/server/subscriptionStore.js';
 import {
   verifyPayPalIdentifier,
+  searchPayPalTransactionByEmail,
   verifyPayPalWebhookSignature,
   classifyPayPalPlan,
   addPlanDuration,
   PayPalCredentials,
+  PayPalVerifiedRecord,
 } from './src/server/paypalService.js';
+import {
+  verifyRazorpayIdentifier,
+  searchRazorpayPaymentByEmail,
+  RazorpayVerifiedRecord,
+} from './src/server/razorpayService.js';
+import {
+  isMicrosoftStoreIdentifier,
+  getMicrosoftStoreCredentials,
+  verifyMicrosoftStorePurchase,
+} from './src/server/microsoftStoreService.js';
 
 const PORT = 3000;
 const DB_FILE = path.join(process.cwd(), 'server_db.json');
@@ -1302,13 +1316,15 @@ interface StoredSubscriptionLedgerEntry {
   orderId?: string;
   captureId?: string;
   paypalSubscriptionId?: string;
+  razorpaySubscriptionId?: string;
   billingPlanId?: string;
+  providerCustomerId?: string;
   payerId?: string;
   payerEmail?: string;
   userId?: string;
   userEmail?: string;
   plan: 'monthly' | 'quarterly' | 'yearly' | 'premium';
-  paymentGateway: 'razorpay' | 'paypal' | 'developer_simulation';
+  paymentGateway: 'razorpay' | 'paypal' | 'microsoft_store' | 'developer_simulation';
   amount?: number;
   currency?: string;
   paymentStatus?: string;
@@ -1869,21 +1885,31 @@ const buildSubscriptionFromLedgerEntry = (
   const statusLabel = isActive
     ? (entry.status === 'cancelled' ? 'cancelled' : 'active')
     : (entry.status === 'active' ? 'expired' : entry.status);
+  const entitlementStatus = isActive
+    ? (entry.status === 'cancelled' ? 'cancelled_paid_through' : 'active')
+    : (entry.status === 'refunded' || entry.status === 'revoked'
+        ? 'refunded'
+        : entry.status === 'suspended'
+        ? 'suspended'
+        : 'expired');
   return {
     subscriptionStatus: isActive ? 'premium' : 'expired',
     status: statusLabel,
+    entitlementStatus,
     plan: entry.plan,
     paymentGateway: entry.paymentGateway,
     transactionId: entry.transactionId,
-    subscriptionId: entry.paypalSubscriptionId || null,
+    subscriptionId: entry.paypalSubscriptionId || entry.razorpaySubscriptionId || null,
     paypalSubscriptionId: entry.paypalSubscriptionId || null,
+    razorpaySubscriptionId: entry.razorpaySubscriptionId || null,
     orderId: entry.orderId || null,
     captureId: entry.captureId || null,
     billingPlanId: entry.billingPlanId || null,
-    payerId: entry.payerId || null,
+    payerId: entry.payerId || entry.providerCustomerId || null,
     payerEmail: entry.payerEmail || null,
     grossAmount: typeof entry.amount === 'number' ? entry.amount : null,
     currency: entry.currency || null,
+    paymentStatus: entry.paymentStatus || null,
     purchaseDate: entry.purchaseDate,
     startDate: entry.startDate || entry.purchaseDate,
     expiryDate: entry.expiryDate,
@@ -1902,7 +1928,13 @@ const ledgerEntryToCanonicalRecord = (
   fallbackUserEmail?: string
 ): CanonicalSubscriptionRecord | null => {
   if (isSimulatedLedgerEntry(entry)) return null;
-  if (entry.paymentGateway !== 'paypal' && entry.paymentGateway !== 'razorpay') return null;
+  if (
+    entry.paymentGateway !== 'paypal' &&
+    entry.paymentGateway !== 'razorpay' &&
+    entry.paymentGateway !== 'microsoft_store'
+  ) {
+    return null;
+  }
   const uid = entry.userId || fallbackUserId || '';
   if (!isRealAccountUserId(uid)) return null;
 
@@ -1911,13 +1943,15 @@ const ledgerEntryToCanonicalRecord = (
     userEmail: isRealNonInternalEmail(entry.userEmail)
       ? entry.userEmail!.trim().toLowerCase()
       : (isRealNonInternalEmail(fallbackUserEmail) ? fallbackUserEmail!.trim().toLowerCase() : null),
+    providerCustomerId: entry.providerCustomerId || entry.payerId || null,
     payerId: entry.payerId || null,
     payerEmail: entry.payerEmail || null,
     transactionId: entry.transactionId,
     orderId: entry.orderId || null,
     captureId: entry.captureId || null,
     paypalSubscriptionId: entry.paypalSubscriptionId || null,
-    subscriptionId: entry.paypalSubscriptionId || null,
+    razorpaySubscriptionId: entry.razorpaySubscriptionId || null,
+    subscriptionId: entry.paypalSubscriptionId || entry.razorpaySubscriptionId || null,
     billingPlanId: entry.billingPlanId || null,
     paymentGateway: entry.paymentGateway,
     plan: entry.plan,
@@ -6962,7 +6996,559 @@ Format cleanly in Markdown with bullet points:
     }
   });
 
-  // Secure Subscription Restoration Endpoint (Persistent Firestore Ownership Lock + PayPal/Razorpay Live Verification)
+  // Shared helper: persist a verified CanonicalSubscriptionRecord to Firestore, fallback ledger, and user DB
+  const persistVerifiedPurchaseRecord = async (
+    canonical: CanonicalSubscriptionRecord,
+    userId: string,
+    userEmail?: string
+  ): Promise<{
+    ok: boolean;
+    subscription?: UserProfile['subscription'];
+    duplicate?: boolean;
+    persistentStoreConfigured?: boolean;
+    statusCode?: number;
+    error?: string;
+    message?: string;
+  }> => {
+    const persistRes = await saveVerifiedEntitlement(canonical);
+    if (!persistRes.ok) {
+      return {
+        ok: false,
+        statusCode: persistRes.code === 'OWNERSHIP_MISMATCH' ? 403 : 503,
+        error: persistRes.code || 'PERSISTENCE_FAILED',
+        message:
+          persistRes.message ||
+          'Unable to save verified subscription to persistent storage. Please try again shortly.',
+      };
+    }
+
+    recordSubscriptionInLedger({
+      transactionId: canonical.transactionId,
+      orderId: canonical.orderId || undefined,
+      captureId: canonical.captureId || undefined,
+      paypalSubscriptionId: canonical.paypalSubscriptionId || undefined,
+      razorpaySubscriptionId: canonical.razorpaySubscriptionId || undefined,
+      billingPlanId: canonical.billingPlanId || undefined,
+      providerCustomerId: canonical.providerCustomerId || canonical.payerId || undefined,
+      payerId: canonical.payerId || undefined,
+      payerEmail: canonical.payerEmail || undefined,
+      userId,
+      ...(isRealNonInternalEmail(userEmail) ? { userEmail: userEmail!.trim().toLowerCase() } : {}),
+      plan: canonical.plan,
+      paymentGateway: canonical.paymentGateway,
+      amount: canonical.grossAmount ?? undefined,
+      currency: canonical.currency || (canonical.paymentGateway === 'razorpay' ? 'INR' : 'USD'),
+      paymentStatus: canonical.paymentStatus || 'COMPLETED',
+      purchaseDate: canonical.purchaseDate,
+      startDate: canonical.startDate || canonical.purchaseDate,
+      expiryDate: canonical.expiryDate,
+      nextBillingDate: canonical.nextBillingDate || null,
+      cancelledAt: canonical.cancelledAt || null,
+      billingCountry: canonical.billingCountry || (canonical.paymentGateway === 'razorpay' ? 'IN' : 'US'),
+      verifiedAt: canonical.verifiedAt,
+      status: canonical.subscriptionStatus,
+    });
+
+    const subscription = persistRes.subscription || toClientSubscription(canonical);
+    const db = readDB(userId, userEmail);
+    db.profile.subscription = subscription;
+    writeDB(db, userId, userEmail);
+
+    return {
+      ok: true,
+      subscription,
+      duplicate: persistRes.duplicate,
+      persistentStoreConfigured: getPersistentStoreStatus().configured,
+    };
+  };
+
+  const buildCanonicalFromPayPal = (
+    rec: PayPalVerifiedRecord,
+    userId: string,
+    userEmail: string | undefined,
+    source: string
+  ): CanonicalSubscriptionRecord => {
+    const nowIso = new Date().toISOString();
+    return {
+      userId,
+      userEmail: isRealNonInternalEmail(userEmail) ? userEmail!.trim().toLowerCase() : null,
+      providerCustomerId: rec.payerId,
+      payerId: rec.payerId,
+      payerEmail: rec.payerEmail,
+      transactionId: rec.transactionId,
+      orderId: rec.orderId,
+      captureId: rec.captureId,
+      paypalSubscriptionId: rec.paypalSubscriptionId,
+      subscriptionId: rec.paypalSubscriptionId,
+      billingPlanId: rec.billingPlanId,
+      paymentGateway: 'paypal',
+      plan: rec.plan,
+      grossAmount: rec.grossAmount,
+      currency: rec.currency,
+      paymentStatus: rec.paymentStatus,
+      subscriptionStatus: rec.subscriptionStatus,
+      purchaseDate: rec.purchaseDate,
+      startDate: rec.startDate,
+      expiryDate: rec.expiryDate,
+      nextBillingDate: rec.nextBillingDate,
+      cancelledAt: rec.cancelledAt,
+      billingCountry: 'US',
+      verifiedAt: nowIso,
+      updatedAt: nowIso,
+      source,
+    };
+  };
+
+  const buildCanonicalFromRazorpay = (
+    rec: RazorpayVerifiedRecord,
+    userId: string,
+    userEmail: string | undefined,
+    source: string
+  ): CanonicalSubscriptionRecord => {
+    const nowIso = new Date().toISOString();
+    return {
+      userId,
+      userEmail: isRealNonInternalEmail(userEmail) ? userEmail!.trim().toLowerCase() : null,
+      providerCustomerId: rec.providerCustomerId,
+      payerId: rec.providerCustomerId,
+      payerEmail: rec.payerEmail,
+      transactionId: rec.transactionId,
+      orderId: rec.orderId,
+      captureId: rec.captureId,
+      razorpaySubscriptionId: rec.razorpaySubscriptionId,
+      subscriptionId: rec.razorpaySubscriptionId,
+      billingPlanId: rec.billingPlanId,
+      paymentGateway: 'razorpay',
+      plan: rec.plan,
+      grossAmount: rec.grossAmount,
+      currency: rec.currency,
+      paymentStatus: rec.paymentStatus,
+      subscriptionStatus: rec.subscriptionStatus,
+      purchaseDate: rec.purchaseDate,
+      startDate: rec.startDate,
+      expiryDate: rec.expiryDate,
+      nextBillingDate: rec.nextBillingDate,
+      cancelledAt: rec.cancelledAt,
+      billingCountry: 'IN',
+      verifiedAt: nowIso,
+      updatedAt: nowIso,
+      source,
+    };
+  };
+
+  const formatInactiveLifecycleError = (
+    status: CanonicalSubscriptionStatus,
+    paymentStatus: string | null | undefined,
+    plan: string,
+    expiryDate: string
+  ): { error: string; message: string; expiryDate?: string } => {
+    const lifecycle = deriveEntitlementLifecycleStatus({
+      subscriptionStatus: status,
+      paymentStatus,
+      expiryDate,
+    });
+    if (lifecycle === 'refunded') {
+      return {
+        error: 'PAYMENT_REFUNDED',
+        message: 'Refund detected for this payment. Refunded purchases are not eligible for Premium access.',
+      };
+    }
+    if (lifecycle === 'reversed') {
+      return {
+        error: 'PAYMENT_REVERSED',
+        message: 'Payment reversal or chargeback detected. This purchase is not eligible for Premium access.',
+      };
+    }
+    if (lifecycle === 'pending') {
+      return {
+        error: 'PAYMENT_PENDING',
+        message: 'Payment was found but is still pending completion. Please wait for payment confirmation and try again.',
+      };
+    }
+    if (lifecycle === 'suspended') {
+      return {
+        error: 'SUBSCRIPTION_SUSPENDED',
+        message: 'This subscription is currently suspended by the payment provider.',
+      };
+    }
+    return {
+      error: 'SUBSCRIPTION_EXPIRED',
+      message: `This ${plan} subscription expired on ${new Date(expiryDate).toLocaleDateString()}. Please renew to continue Premium access.`,
+      expiryDate,
+    };
+  };
+
+  // Shared helper: Check & restore purchases strictly by the signed-in user's verified email address
+  const handleEmailPurchaseRestore = async (
+    userId: string,
+    userEmail: string | undefined,
+    res: express.Response
+  ) => {
+    if (!isRealAccountUserId(userId)) {
+      return res.status(401).json({
+        error: 'ACCOUNT_REQUIRED',
+        message: 'Please sign in to your Study Planner account before checking purchases.',
+      });
+    }
+
+    if (!isRealNonInternalEmail(userEmail)) {
+      return res.status(400).json({
+        error: 'VERIFIED_EMAIL_REQUIRED',
+        message:
+          'No verified email address is linked to this session. Please sign in with your email account or enter your Payment ID / Order ID below.',
+      });
+    }
+
+    const normalizedEmail = userEmail!.trim().toLowerCase();
+
+    // 1. Check authoritative subscription for this userId / email first
+    const existingAuth = await resolveAuthoritativeSubscriptionAsync(userId, normalizedEmail, 'US');
+    if (existingAuth.unavailable) {
+      return res.status(503).json({
+        error: 'STORE_UNAVAILABLE',
+        message: 'Subscription verification database is temporarily unavailable. Please try again in a moment.',
+      });
+    }
+    if (existingAuth.hasActiveSubscription && existingAuth.record) {
+      const db = readDB(userId, normalizedEmail);
+      db.profile.subscription = existingAuth.subscription;
+      writeDB(db, userId, normalizedEmail);
+      return res.json({
+        success: true,
+        duplicate: true,
+        restoredBy: 'account',
+        persistentStoreConfigured: existingAuth.persistentStoreConfigured,
+        message:
+          existingAuth.record.subscriptionStatus === 'cancelled'
+            ? `Active ${existingAuth.record.plan} subscription restored (cancelled, paid through ${new Date(existingAuth.record.expiryDate).toLocaleDateString()}).`
+            : `Premium ${existingAuth.record.plan} subscription verified and restored for ${normalizedEmail}!`,
+        subscription: existingAuth.subscription,
+      });
+    }
+
+    // 2. Search persistent Firestore subscriptions + payment_transactions by BOTH userEmail AND payerEmail
+    const emailStoreLookup = await findSubscriptionOrTransactionByEmail(normalizedEmail);
+    if (emailStoreLookup.unavailable) {
+      return res.status(503).json({
+        error: 'STORE_UNAVAILABLE',
+        message: 'Subscription verification database is temporarily unavailable. Please try again in a moment.',
+      });
+    }
+
+    if (emailStoreLookup.record || emailStoreLookup.transactionLock) {
+      const matchedRecord = emailStoreLookup.record;
+      const matchedLock = emailStoreLookup.transactionLock;
+      const ownerUid = matchedRecord?.userId || matchedLock?.userId || '';
+
+      if (isRealAccountUserId(ownerUid) && ownerUid !== userId) {
+        return res.status(403).json({
+          error: 'OWNERSHIP_MISMATCH',
+          message:
+            'Purchase verified, but account linking needs attention: this purchase is linked to a different Study Planner account.',
+        });
+      }
+
+      if (matchedRecord) {
+        if (!isCanonicalRecordEntitled(matchedRecord)) {
+          const errInfo = formatInactiveLifecycleError(
+            matchedRecord.subscriptionStatus,
+            matchedRecord.paymentStatus,
+            matchedRecord.plan,
+            matchedRecord.expiryDate
+          );
+          return res.status(400).json(errInfo);
+        }
+
+        const linkedRecord: CanonicalSubscriptionRecord = {
+          ...matchedRecord,
+          userId,
+          userEmail: normalizedEmail,
+          updatedAt: new Date().toISOString(),
+          source: matchedRecord.source || 'restore-email',
+        };
+        const persisted = await persistVerifiedPurchaseRecord(linkedRecord, userId, normalizedEmail);
+        if (!persisted.ok) {
+          return res.status(persisted.statusCode).json({
+            error: persisted.error,
+            message: persisted.message,
+          });
+        }
+        return res.json({
+          success: true,
+          duplicate: persisted.duplicate,
+          restoredBy: 'email_store',
+          persistentStoreConfigured: persisted.persistentStoreConfigured,
+          message: `Premium ${linkedRecord.plan} subscription found and restored for ${normalizedEmail}!`,
+          subscription: persisted.subscription,
+        });
+      }
+
+      if (matchedLock) {
+        const lockAsCanonical: CanonicalSubscriptionRecord = {
+          userId,
+          userEmail: normalizedEmail,
+          providerCustomerId: matchedLock.providerCustomerId || matchedLock.payerId || null,
+          payerId: matchedLock.payerId || null,
+          payerEmail: matchedLock.payerEmail || normalizedEmail,
+          transactionId: matchedLock.transactionId,
+          orderId: matchedLock.orderId || null,
+          captureId: matchedLock.captureId || null,
+          paypalSubscriptionId: matchedLock.paypalSubscriptionId || null,
+          razorpaySubscriptionId: matchedLock.razorpaySubscriptionId || null,
+          subscriptionId: matchedLock.subscriptionId || null,
+          paymentGateway: matchedLock.paymentGateway,
+          plan: matchedLock.plan,
+          grossAmount: matchedLock.grossAmount ?? null,
+          currency: matchedLock.currency || null,
+          paymentStatus: matchedLock.paymentStatus || 'COMPLETED',
+          subscriptionStatus: matchedLock.subscriptionStatus,
+          purchaseDate: matchedLock.purchaseDate,
+          startDate: matchedLock.purchaseDate,
+          expiryDate: matchedLock.expiryDate,
+          billingCountry: matchedLock.paymentGateway === 'razorpay' ? 'IN' : 'US',
+          verifiedAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+          source: 'restore-email-lock',
+        };
+
+        if (!isCanonicalRecordEntitled(lockAsCanonical)) {
+          const errInfo = formatInactiveLifecycleError(
+            lockAsCanonical.subscriptionStatus,
+            lockAsCanonical.paymentStatus,
+            lockAsCanonical.plan,
+            lockAsCanonical.expiryDate
+          );
+          return res.status(400).json(errInfo);
+        }
+
+        const persisted = await persistVerifiedPurchaseRecord(lockAsCanonical, userId, normalizedEmail);
+        if (!persisted.ok) {
+          return res.status(persisted.statusCode).json({
+            error: persisted.error,
+            message: persisted.message,
+          });
+        }
+        return res.json({
+          success: true,
+          duplicate: persisted.duplicate,
+          restoredBy: 'email_transaction',
+          persistentStoreConfigured: persisted.persistentStoreConfigured,
+          message: `Premium ${lockAsCanonical.plan} purchase recovered and linked to ${normalizedEmail}!`,
+          subscription: persisted.subscription,
+        });
+      }
+    }
+
+    // 3. Search local subscriptions ledger across BOTH userEmail AND payerEmail
+    const ledger = readSubscriptionsLedger().filter((e) => !isSimulatedLedgerEntry(e));
+    const emailLedgerMatches = ledger.filter((e) => {
+      const eUserMail = (e.userEmail || '').trim().toLowerCase();
+      const ePayerMail = (e.payerEmail || '').trim().toLowerCase();
+      return eUserMail === normalizedEmail || ePayerMail === normalizedEmail;
+    });
+
+    if (emailLedgerMatches.length > 0) {
+      const differentOwner = emailLedgerMatches.find(
+        (e) => isRealAccountUserId(e.userId) && e.userId !== userId && !isUserIdentityMatch(e.userId, e.userEmail, userId, normalizedEmail)
+      );
+      const eligible = emailLedgerMatches.filter(
+        (e) => !isRealAccountUserId(e.userId) || e.userId === userId || isUserIdentityMatch(e.userId, e.userEmail, userId, normalizedEmail)
+      );
+
+      if (eligible.length === 0 && differentOwner) {
+        return res.status(403).json({
+          error: 'OWNERSHIP_MISMATCH',
+          message:
+            'Purchase verified, but account linking needs attention: this purchase is already linked to a different Study Planner account.',
+        });
+      }
+
+      const activeLedger = eligible
+        .filter(
+          (e) =>
+            (e.status === 'active' || e.status === 'cancelled') &&
+            Number.isFinite(new Date(e.expiryDate).getTime()) &&
+            new Date(e.expiryDate).getTime() > Date.now()
+        )
+        .sort((a, b) => new Date(b.expiryDate).getTime() - new Date(a.expiryDate).getTime());
+
+      const bestEntry = activeLedger[0] || eligible[0];
+      if (!activeLedger[0]) {
+        const errInfo = formatInactiveLifecycleError(
+          bestEntry.status,
+          bestEntry.paymentStatus,
+          bestEntry.plan,
+          bestEntry.expiryDate
+        );
+        return res.status(400).json(errInfo);
+      }
+
+      const canonicalFromLedger = ledgerEntryToCanonicalRecord(bestEntry, userId, normalizedEmail);
+      if (canonicalFromLedger) {
+        const persisted = await persistVerifiedPurchaseRecord(canonicalFromLedger, userId, normalizedEmail);
+        if (!persisted.ok) {
+          return res.status(persisted.statusCode).json({
+            error: persisted.error,
+            message: persisted.message,
+          });
+        }
+        return res.json({
+          success: true,
+          duplicate: persisted.duplicate,
+          restoredBy: 'email_ledger',
+          persistentStoreConfigured: persisted.persistentStoreConfigured,
+          message: `Premium ${canonicalFromLedger.plan} subscription recovered for ${normalizedEmail}!`,
+          subscription: persisted.subscription,
+        });
+      }
+    }
+
+    // 4. Query configured payment providers directly by verified email (PayPal Reporting + Razorpay Payments)
+    const ppCreds = getPaypalCredentials();
+    const rzpCreds = getRazorpayCredentials();
+    const paypalConfigured = Boolean(ppCreds.clientId && ppCreds.clientSecret);
+    const razorpayConfigured = Boolean(rzpCreds.keyId && rzpCreds.keySecret);
+
+    let sawProviderUnavailable = false;
+    let definitiveFailure: { error: string; message: string; expiryDate?: string } | null = null;
+
+    if (paypalConfigured) {
+      const ppEmailRes = await searchPayPalTransactionByEmail(normalizedEmail, ppCreds);
+      if (ppEmailRes.ok && ppEmailRes.record) {
+        const rec = ppEmailRes.record;
+        if (isRealAccountUserId(rec.customUserId) && rec.customUserId !== userId) {
+          return res.status(403).json({
+            error: 'OWNERSHIP_MISMATCH',
+            message:
+              'Purchase verified on PayPal, but account linking needs attention: it belongs to a different Study Planner account.',
+          });
+        }
+        const canonical = buildCanonicalFromPayPal(rec, userId, normalizedEmail, 'restore-paypal-email');
+        const persisted = await persistVerifiedPurchaseRecord(canonical, userId, normalizedEmail);
+        if (!persisted.ok) {
+          return res.status(persisted.statusCode).json({
+            error: persisted.error,
+            message: persisted.message,
+          });
+        }
+        return res.json({
+          success: true,
+          provider: 'paypal',
+          restoredBy: 'paypal_email',
+          duplicate: persisted.duplicate,
+          persistentStoreConfigured: persisted.persistentStoreConfigured,
+          message: `PayPal Premium (${canonical.plan}) purchase verified and linked to ${normalizedEmail}!`,
+          subscription: persisted.subscription,
+        });
+      }
+      if (ppEmailRes.apiUnavailable) {
+        sawProviderUnavailable = true;
+      } else if (ppEmailRes.code && ppEmailRes.code !== 'PAYMENT_NOT_FOUND' && ppEmailRes.code !== 'PAYPAL_CONFIG_MISSING') {
+        definitiveFailure = {
+          error: ppEmailRes.code,
+          message: ppEmailRes.message || 'PayPal purchase found but is not eligible for Premium access.',
+          expiryDate: ppEmailRes.record?.expiryDate,
+        };
+      }
+    }
+
+    if (razorpayConfigured) {
+      const rzpEmailRes = await searchRazorpayPaymentByEmail(normalizedEmail, rzpCreds);
+      if (rzpEmailRes.ok && rzpEmailRes.record) {
+        const rec = rzpEmailRes.record;
+        if (isRealAccountUserId(rec.customUserId) && rec.customUserId !== userId) {
+          return res.status(403).json({
+            error: 'OWNERSHIP_MISMATCH',
+            message:
+              'Purchase verified on Razorpay, but account linking needs attention: it belongs to a different Study Planner account.',
+          });
+        }
+        const canonical = buildCanonicalFromRazorpay(rec, userId, normalizedEmail, 'restore-razorpay-email');
+        const persisted = await persistVerifiedPurchaseRecord(canonical, userId, normalizedEmail);
+        if (!persisted.ok) {
+          return res.status(persisted.statusCode).json({
+            error: persisted.error,
+            message: persisted.message,
+          });
+        }
+        return res.json({
+          success: true,
+          provider: 'razorpay',
+          restoredBy: 'razorpay_email',
+          duplicate: persisted.duplicate,
+          persistentStoreConfigured: persisted.persistentStoreConfigured,
+          message: `Razorpay Premium (${canonical.plan}) purchase verified and linked to ${normalizedEmail}!`,
+          subscription: persisted.subscription,
+        });
+      }
+      if (rzpEmailRes.apiUnavailable) {
+        sawProviderUnavailable = true;
+      } else if (
+        !definitiveFailure &&
+        rzpEmailRes.code &&
+        rzpEmailRes.code !== 'PAYMENT_NOT_FOUND' &&
+        rzpEmailRes.code !== 'RAZORPAY_CONFIG_MISSING'
+      ) {
+        definitiveFailure = {
+          error: rzpEmailRes.code,
+          message: rzpEmailRes.message || 'Razorpay purchase found but is not eligible for Premium access.',
+          expiryDate: rzpEmailRes.record?.expiryDate,
+        };
+      }
+    }
+
+    if (definitiveFailure) {
+      return res.status(400).json(definitiveFailure);
+    }
+
+    if (sawProviderUnavailable) {
+      return res.status(503).json({
+        error: 'PROVIDER_UNAVAILABLE',
+        message:
+          'Payment provider verification is temporarily unavailable. Please try again in a moment or enter your Payment ID below.',
+      });
+    }
+
+    if (!existingAuth.persistentStoreConfigured && !paypalConfigured && !razorpayConfigured) {
+      return res.status(503).json({
+        error: 'SERVER_CREDENTIALS_MISSING',
+        message:
+          'Server payment verification credentials are missing on this deployment, so purchases cannot be queried from PayPal, Razorpay, or the cloud database right now.',
+      });
+    }
+
+    // If an expired/refunded record existed on the account itself, report that clearly instead of "not found"
+    if (existingAuth.record && !existingAuth.hasActiveSubscription) {
+      const errInfo = formatInactiveLifecycleError(
+        existingAuth.record.subscriptionStatus,
+        existingAuth.record.paymentStatus,
+        existingAuth.record.plan,
+        existingAuth.record.expiryDate
+      );
+      return res.status(400).json(errInfo);
+    }
+
+    return res.status(404).json({
+      error: 'EMAIL_PURCHASE_NOT_FOUND',
+      message: `No active Premium purchase was found for ${normalizedEmail}. If you completed checkout with a different PayPal/Razorpay email or via an Order ID, enter your exact PayPal or Razorpay Payment/Order/Subscription ID below.`,
+    });
+  };
+
+  // Dedicated Check Purchases by Verified Email Endpoint
+  app.post('/api/subscription/restore-by-email', async (req, res) => {
+    try {
+      const { userId, userEmail } = getEffectiveUser(req);
+      return await handleEmailPurchaseRestore(userId, userEmail, res);
+    } catch (err: any) {
+      console.error('[Restore By Email Error]:', err);
+      return res.status(500).json({
+        error: 'RESTORE_INTERNAL_ERROR',
+        message: 'Unable to check purchases by email right now. Please try again.',
+      });
+    }
+  });
+
+  // Secure Subscription Restoration Endpoint (Persistent Firestore Ownership Lock + Provider-Specific Verification)
   app.post('/api/subscription/restore', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
@@ -6973,138 +7559,136 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
-      const rawId = req.body?.identifier || req.body?.transactionId || req.body?.paymentId || req.body?.orderId || req.body?.email || userEmail || userId;
-      if (!rawId || typeof rawId !== 'string') {
+      const mode = typeof req.body?.mode === 'string' ? req.body.mode.trim().toLowerCase() : 'id';
+      const rawProvider = typeof req.body?.provider === 'string' ? req.body.provider.trim().toLowerCase() : 'auto';
+      const requestedProvider: 'auto' | 'paypal' | 'razorpay' | 'microsoft_store' =
+        rawProvider === 'paypal' || rawProvider === 'razorpay' || rawProvider === 'microsoft_store'
+          ? rawProvider
+          : 'auto';
+
+      const rawId =
+        req.body?.identifier ||
+        req.body?.transactionId ||
+        req.body?.paymentId ||
+        req.body?.orderId ||
+        req.body?.subscriptionId ||
+        req.body?.email;
+
+      if (mode === 'email' || (!rawId && userEmail)) {
+        return await handleEmailPurchaseRestore(userId, userEmail, res);
+      }
+
+      if (!rawId || typeof rawId !== 'string' || !rawId.trim()) {
         return res.status(400).json({
           error: 'ID_REQUIRED',
-          message: 'Payment ID, Order ID, PayPal Subscription ID, or signed-in account is required for subscription restoration.',
+          message: 'Please enter a PayPal Transaction/Order/Subscription ID, Razorpay Payment/Order/Subscription ID, or use Check Purchases by Email.',
         });
       }
 
       const cleanId = rawId.trim();
 
-      // Guard: Do not automatically trust a typed email alone without verified identity match
-      if (cleanId.includes('@') && (!userEmail || userEmail.toLowerCase() !== cleanId.toLowerCase())) {
-        return res.status(401).json({
-          error: 'VERIFICATION_REQUIRED',
-          message: 'To restore subscriptions linked to an email address, please sign in with that exact verified account.',
-        });
-      }
-
-      const isSelfAccountLookup =
-        cleanId.toLowerCase() === userId.toLowerCase() ||
-        Boolean(userEmail && cleanId.toLowerCase() === userEmail.toLowerCase());
-
-      // 0. Check Persistent Firestore Store FIRST (prevents ephemeral serverless loss & enforces ownership lock)
-      if (isSelfAccountLookup) {
-        const existingAuth = await resolveAuthoritativeSubscriptionAsync(userId, userEmail, 'US');
-        if (existingAuth.unavailable) {
-          return res.status(503).json({
-            error: 'STORE_UNAVAILABLE',
-            message: 'Subscription verification database is temporarily unreachable. Please try again shortly.',
+      // Guard: Never trust an unverified typed email that does not match the signed-in account
+      if (cleanId.includes('@')) {
+        if (!userEmail || userEmail.toLowerCase() !== cleanId.toLowerCase()) {
+          return res.status(401).json({
+            error: 'VERIFICATION_REQUIRED',
+            message: 'To check purchases for an email address, please sign in with that exact verified account.',
           });
         }
-        if (existingAuth.hasActiveSubscription && existingAuth.record) {
+        return await handleEmailPurchaseRestore(userId, userEmail, res);
+      }
+
+      // If client explicitly passed their own UID without specifying a payment ID, run email/account restore
+      if (cleanId.toLowerCase() === userId.toLowerCase() && requestedProvider === 'auto') {
+        return await handleEmailPurchaseRestore(userId, userEmail, res);
+      }
+
+      // 1. Check Persistent Firestore transaction lock FIRST (enforces cross-account ownership lock & idempotency)
+      const lockLookup = await findPaymentTransactionLock(cleanId);
+      if (lockLookup.unavailable) {
+        return res.status(503).json({
+          error: 'STORE_UNAVAILABLE',
+          message: 'Subscription verification database is temporarily unavailable. Please try again shortly.',
+        });
+      }
+      if (lockLookup.lock) {
+        if (lockLookup.lock.userId && lockLookup.lock.userId !== userId) {
+          return res.status(403).json({
+            error: 'OWNERSHIP_MISMATCH',
+            message: 'Payment belongs to a different Study Planner account and cannot be attached to your account.',
+          });
+        }
+
+        const ownedAuth = await resolveAuthoritativeSubscriptionAsync(userId, userEmail, 'US');
+        if (ownedAuth.record) {
+          if (!ownedAuth.hasActiveSubscription) {
+            const errInfo = formatInactiveLifecycleError(
+              ownedAuth.record.subscriptionStatus,
+              ownedAuth.record.paymentStatus,
+              ownedAuth.record.plan,
+              ownedAuth.record.expiryDate
+            );
+            return res.status(400).json(errInfo);
+          }
+
           const db = readDB(userId, userEmail);
-          db.profile.subscription = existingAuth.subscription;
+          db.profile.subscription = ownedAuth.subscription;
           writeDB(db, userId, userEmail);
           return res.json({
             success: true,
             duplicate: true,
-            persistentStoreConfigured: existingAuth.persistentStoreConfigured,
-            message: `Premium ${existingAuth.record.plan} subscription verified and restored for your account!`,
-            subscription: existingAuth.subscription,
+            provider: ownedAuth.record.paymentGateway,
+            persistentStoreConfigured: ownedAuth.persistentStoreConfigured,
+            message:
+              ownedAuth.record.subscriptionStatus === 'cancelled'
+                ? `Premium ${ownedAuth.record.plan} subscription verified! Access remains active through ${new Date(ownedAuth.record.expiryDate).toLocaleDateString()}.`
+                : `Premium ${ownedAuth.record.plan} subscription is already linked and active on your account!`,
+            subscription: ownedAuth.subscription,
           });
-        }
-      } else {
-        const lockLookup = await findPaymentTransactionLock(cleanId);
-        if (lockLookup.unavailable) {
-          return res.status(503).json({
-            error: 'STORE_UNAVAILABLE',
-            message: 'Subscription verification database is temporarily unreachable. Please try again shortly.',
-          });
-        }
-        if (lockLookup.lock) {
-          if (lockLookup.lock.userId && lockLookup.lock.userId !== userId) {
-            return res.status(403).json({
-              error: 'OWNERSHIP_MISMATCH',
-              message: 'This payment transaction is already linked to a different Study Planner account and cannot be attached to your account.',
-            });
-          }
-
-          // Already owned by THIS user — return idempotently without extending expiry or duplicating records
-          const ownedAuth = await resolveAuthoritativeSubscriptionAsync(userId, userEmail, 'US');
-          if (ownedAuth.record) {
-            if (ownedAuth.record.subscriptionStatus === 'refunded' || ownedAuth.record.subscriptionStatus === 'revoked') {
-              return res.status(400).json({
-                error: 'PAYMENT_REFUNDED',
-                message: 'This payment was refunded or revoked and is no longer eligible for Premium access.',
-              });
-            }
-            if (!ownedAuth.hasActiveSubscription) {
-              return res.status(400).json({
-                error: 'SUBSCRIPTION_EXPIRED',
-                message: `This subscription (${ownedAuth.record.plan}) expired on ${new Date(ownedAuth.record.expiryDate).toLocaleDateString()}. Please renew to access Premium features.`,
-                expiryDate: ownedAuth.record.expiryDate,
-              });
-            }
-
-            const db = readDB(userId, userEmail);
-            db.profile.subscription = ownedAuth.subscription;
-            writeDB(db, userId, userEmail);
-            return res.json({
-              success: true,
-              duplicate: true,
-              persistentStoreConfigured: ownedAuth.persistentStoreConfigured,
-              message: `Premium ${ownedAuth.record.plan} subscription is already linked and active on your account!`,
-              subscription: ownedAuth.subscription,
-            });
-          }
         }
       }
 
-      // 1. Check local subscriptions ledger with strict ownership verification (and backfill to Firestore if configured)
+      // 2. Check local subscriptions ledger by transactionId, orderId, captureId, paypalSubscriptionId, razorpaySubscriptionId
       const ledger = readSubscriptionsLedger();
       const lowerId = cleanId.toLowerCase();
-      const matchingEntries = ledger.filter(e => {
-        if (cleanId) {
-          if (e.transactionId && e.transactionId.toLowerCase() === lowerId) return true;
-          if (e.orderId && e.orderId.toLowerCase() === lowerId) return true;
-          if (e.paypalSubscriptionId && e.paypalSubscriptionId.toLowerCase() === lowerId) return true;
-          if (e.userId && e.userId.toLowerCase() === lowerId) return true;
-          if (e.userEmail && e.userEmail.toLowerCase() === lowerId) return true;
-        }
+      const matchingEntries = ledger.filter((e) => {
+        if (e.transactionId && e.transactionId.toLowerCase() === lowerId) return true;
+        if (e.orderId && e.orderId.toLowerCase() === lowerId) return true;
+        if (e.captureId && e.captureId.toLowerCase() === lowerId) return true;
+        if (e.paypalSubscriptionId && e.paypalSubscriptionId.toLowerCase() === lowerId) return true;
+        if (e.razorpaySubscriptionId && e.razorpaySubscriptionId.toLowerCase() === lowerId) return true;
         return false;
       });
 
-      const identityEntries = matchingEntries.length > 0
-        ? matchingEntries
-        : (isSelfAccountLookup ? ledger.filter(e => isUserIdentityMatch(e.userId, e.userEmail, userId, userEmail)) : []);
-
-      if (identityEntries.length > 0) {
-        const ownedEntries = identityEntries.filter(e => isUserIdentityMatch(e.userId, e.userEmail, userId, userEmail));
-        const unownedAmbiguous = identityEntries.filter(e => !e.userId && !e.userEmail);
-        const ownedByDifferentUser = identityEntries.filter(
-          e => (Boolean(e.userId) || Boolean(e.userEmail)) && !isUserIdentityMatch(e.userId, e.userEmail, userId, userEmail)
+      if (matchingEntries.length > 0) {
+        const ownedEntries = matchingEntries.filter((e) =>
+          isUserIdentityMatch(e.userId, e.userEmail, userId, userEmail) ||
+          (!isRealAccountUserId(e.userId) && isRealNonInternalEmail(userEmail) && (e.payerEmail || '').toLowerCase() === userEmail!.toLowerCase())
+        );
+        const unownedAmbiguous = matchingEntries.filter((e) => !e.userId && !e.userEmail && !e.payerEmail);
+        const ownedByDifferentUser = matchingEntries.filter(
+          (e) =>
+            (Boolean(e.userId) || Boolean(e.userEmail)) &&
+            !isUserIdentityMatch(e.userId, e.userEmail, userId, userEmail)
         );
 
         if (ownedEntries.length === 0) {
           if (ownedByDifferentUser.length > 0) {
             return res.status(403).json({
               error: 'OWNERSHIP_MISMATCH',
-              message: 'This subscription belongs to a different Study Planner account and cannot be attached to your account.',
+              message: 'Payment belongs to a different Study Planner account and cannot be attached to your account.',
             });
           }
           if (unownedAmbiguous.length > 0) {
             return res.status(409).json({
-              error: 'AMBIGUOUS_OWNERSHIP',
+              error: 'ACCOUNT_LINKING_REQUIRED',
               requiresManualVerification: true,
-              message: 'Subscription ownership cannot be automatically verified for this unlinked transaction. It has been preserved for manual verification.',
+              message: 'Purchase verified, but account linking needs attention: ownership cannot be automatically confirmed for this unlinked transaction.',
             });
           }
         }
 
-        const realOwnedEntries = ownedEntries.filter(e => !isSimulatedLedgerEntry(e));
+        const realOwnedEntries = ownedEntries.filter((e) => !isSimulatedLedgerEntry(e));
         if (realOwnedEntries.length === 0) {
           return res.status(403).json({
             error: 'SIMULATED_SUBSCRIPTION_REJECTED',
@@ -7113,332 +7697,293 @@ Format cleanly in Markdown with bullet points:
         }
 
         const activeMatches = realOwnedEntries
-          .filter(e => (e.status === 'active' || e.status === 'cancelled') && !isNaN(new Date(e.expiryDate).getTime()) && new Date(e.expiryDate).getTime() > Date.now())
+          .filter(
+            (e) =>
+              (e.status === 'active' || e.status === 'cancelled') &&
+              Number.isFinite(new Date(e.expiryDate).getTime()) &&
+              new Date(e.expiryDate).getTime() > Date.now()
+          )
           .sort((a, b) => new Date(b.expiryDate).getTime() - new Date(a.expiryDate).getTime());
 
         const ledgerEntry = activeMatches[0] || realOwnedEntries[0];
-        if (ledgerEntry.status === 'refunded' || ledgerEntry.status === 'revoked') {
-          return res.status(400).json({
-            error: 'PAYMENT_REFUNDED',
-            message: 'This payment was refunded or revoked and cannot be restored.',
-          });
-        }
-        const expiryTime = new Date(ledgerEntry.expiryDate).getTime();
-        if ((ledgerEntry.status !== 'active' && ledgerEntry.status !== 'cancelled') || isNaN(expiryTime) || expiryTime <= Date.now()) {
-          return res.status(400).json({
-            error: 'SUBSCRIPTION_EXPIRED',
-            message: `This subscription (${ledgerEntry.plan}) expired on ${new Date(ledgerEntry.expiryDate).toLocaleDateString()}. Please renew to access Premium features.`,
-            expiryDate: ledgerEntry.expiryDate,
-          });
+        if (!activeMatches[0]) {
+          const errInfo = formatInactiveLifecycleError(
+            ledgerEntry.status,
+            ledgerEntry.paymentStatus,
+            ledgerEntry.plan,
+            ledgerEntry.expiryDate
+          );
+          return res.status(400).json(errInfo);
         }
 
         const canonicalFromLedger = ledgerEntryToCanonicalRecord(ledgerEntry, userId, userEmail);
         if (canonicalFromLedger) {
-          const saved = await saveVerifiedEntitlement(canonicalFromLedger);
-          if (!saved.ok && saved.code === 'OWNERSHIP_MISMATCH') {
-            return res.status(403).json({
-              error: 'OWNERSHIP_MISMATCH',
-              message: saved.message,
+          const persisted = await persistVerifiedPurchaseRecord(canonicalFromLedger, userId, userEmail);
+          if (!persisted.ok) {
+            return res.status(persisted.statusCode).json({
+              error: persisted.error,
+              message: persisted.message,
             });
           }
+          return res.json({
+            success: true,
+            duplicate: persisted.duplicate,
+            provider: canonicalFromLedger.paymentGateway,
+            persistentStoreConfigured: persisted.persistentStoreConfigured,
+            message: `Premium ${canonicalFromLedger.plan} subscription successfully verified and restored!`,
+            subscription: persisted.subscription,
+          });
         }
-
-        const db = readDB(userId, userEmail);
-        db.profile.subscription = buildSubscriptionFromLedgerEntry(ledgerEntry, true);
-        writeDB(db, userId, userEmail);
-
-        return res.json({
-          success: true,
-          duplicate: true,
-          persistentStoreConfigured: getPersistentStoreStatus().configured,
-          message: `Premium ${ledgerEntry.plan} subscription successfully verified and restored!`,
-          subscription: db.profile.subscription,
-        });
       }
 
-      // 2. Query Razorpay API directly if it's a Razorpay payment ID (e.g., starts with pay_)
-      if (cleanId.startsWith('pay_')) {
-        const { keyId, keySecret } = getRazorpayCredentials();
-        if (!keyId || !keySecret) {
-          return res.status(503).json({
-            error: 'RAZORPAY_CONFIG_MISSING',
-            message: 'Razorpay verification is temporarily unavailable on this environment.',
-          });
-        }
+      // 3. Microsoft Store isolation: NEVER forward Microsoft Store IDs or explicit Microsoft Store requests to PayPal/Razorpay
+      if (requestedProvider === 'microsoft_store' || (requestedProvider === 'auto' && isMicrosoftStoreIdentifier(cleanId))) {
+        const msResult = await verifyMicrosoftStorePurchase(
+          {
+            identifier: cleanId,
+            storeIdKey: typeof req.body?.storeIdKey === 'string' ? req.body.storeIdKey.trim() : undefined,
+          },
+          getMicrosoftStoreCredentials()
+        );
 
-        const authHeader = 'Basic ' + Buffer.from(`${keyId}:${keySecret}`).toString('base64');
-        const rzpRes = await fetch(`https://api.razorpay.com/v1/payments/${cleanId}`, {
-          headers: { Authorization: authHeader },
-        });
-
-        if (rzpRes.status >= 500) {
-          return res.status(503).json({
-            error: 'RAZORPAY_UNAVAILABLE',
-            message: 'Razorpay verification service is temporarily unavailable. Please try again shortly.',
-          });
-        }
-        if (!rzpRes.ok) {
-          return res.status(404).json({
-            error: 'PAYMENT_NOT_FOUND',
-            message: 'Payment ID not found on Razorpay. Please check the ID from your receipt email.',
-          });
-        }
-
-        const paymentData = (await rzpRes.json()) as any;
-        if (paymentData.status === 'refunded') {
+        if (!msResult.ok) {
+          if (msResult.code === 'MICROSOFT_STORE_NOT_CONFIGURED') {
+            return res.status(503).json({
+              error: 'MICROSOFT_STORE_NOT_CONFIGURED',
+              message: msResult.message,
+            });
+          }
+          if (msResult.apiUnavailable) {
+            return res.status(503).json({
+              error: 'PROVIDER_UNAVAILABLE',
+              message: msResult.message || 'Microsoft Store verification service is temporarily unavailable.',
+            });
+          }
+          if (msResult.code === 'PAYMENT_NOT_FOUND') {
+            return res.status(404).json({
+              error: 'PAYMENT_NOT_FOUND',
+              message: msResult.message || 'Payment ID not found on Microsoft Store.',
+            });
+          }
           return res.status(400).json({
-            error: 'PAYMENT_REFUNDED',
-            message: 'This Razorpay payment has been refunded and cannot be restored.',
-          });
-        }
-        if (paymentData.status !== 'captured' && paymentData.status !== 'authorized') {
-          return res.status(400).json({
-            error: 'PAYMENT_NOT_COMPLETED',
-            message: `Payment status is ${paymentData.status}. Only captured payments can be restored.`,
+            error: msResult.code || 'MICROSOFT_STORE_VERIFICATION_FAILED',
+            message: msResult.message || 'Unable to verify Microsoft Store purchase.',
           });
         }
 
-        // Verify payment metadata does not belong to a different Study Planner account
-        const paymentNoteUid = paymentData.notes?.userId;
-        const paymentEmail = typeof paymentData.email === 'string' ? paymentData.email.trim().toLowerCase() : '';
-        if (isRealAccountUserId(paymentNoteUid) && paymentNoteUid !== userId) {
-          return res.status(403).json({
-            error: 'OWNERSHIP_MISMATCH',
-            message: 'This Razorpay payment is registered to a different Study Planner account.',
-          });
-        }
-        if (isRealNonInternalEmail(paymentEmail) && isRealNonInternalEmail(userEmail) && paymentEmail !== userEmail!.toLowerCase()) {
-          return res.status(403).json({
-            error: 'OWNERSHIP_MISMATCH',
-            message: 'The payer email on this Razorpay receipt does not match your signed-in account.',
-          });
-        }
-
-        // Determine plan from amount: ₹99 (9900 paise) = monthly, ₹999 (99900 paise) = yearly
-        const amountPaise = paymentData.amount || 0;
-        const plan: 'monthly' | 'yearly' = amountPaise >= 50000 ? 'yearly' : 'monthly';
-        const createdTimeMs = (paymentData.created_at || Math.floor(Date.now() / 1000)) * 1000;
-        const purchaseDate = new Date(createdTimeMs);
-        const expiryDate = new Date(createdTimeMs);
-
-        if (plan === 'monthly') {
-          expiryDate.setMonth(expiryDate.getMonth() + 1);
-        } else {
-          expiryDate.setFullYear(expiryDate.getFullYear() + 1);
-        }
-
-        if (expiryDate.getTime() <= Date.now()) {
-          return res.status(400).json({
-            error: 'SUBSCRIPTION_EXPIRED',
-            message: `This Razorpay subscription expired on ${expiryDate.toLocaleDateString()}. Please renew to continue Premium access.`,
-            expiryDate: expiryDate.toISOString(),
-          });
-        }
-
-        const nowIso = new Date().toISOString();
-        const canonicalRzp: CanonicalSubscriptionRecord = {
-          userId,
-          userEmail: isRealNonInternalEmail(userEmail) ? userEmail!.trim().toLowerCase() : null,
-          payerEmail: paymentEmail || null,
-          transactionId: paymentData.id,
-          orderId: paymentData.order_id || null,
-          captureId: paymentData.id,
-          paymentGateway: 'razorpay',
-          plan,
-          grossAmount: amountPaise / 100,
-          currency: paymentData.currency || 'INR',
-          paymentStatus: 'CAPTURED',
-          subscriptionStatus: 'active',
-          purchaseDate: purchaseDate.toISOString(),
-          startDate: purchaseDate.toISOString(),
-          expiryDate: expiryDate.toISOString(),
-          billingCountry: 'IN',
-          verifiedAt: nowIso,
-          updatedAt: nowIso,
-          source: 'restore-razorpay',
-        };
-
-        const persistRes = await saveVerifiedEntitlement(canonicalRzp);
-        if (!persistRes.ok) {
-          return res.status(persistRes.code === 'OWNERSHIP_MISMATCH' ? 403 : 503).json({
-            error: persistRes.code || 'PERSISTENCE_FAILED',
-            message: persistRes.message,
-          });
-        }
-
-        recordSubscriptionInLedger({
-          transactionId: paymentData.id,
-          orderId: paymentData.order_id,
-          userId,
-          ...(isRealNonInternalEmail(userEmail) ? { userEmail } : {}),
-          plan,
-          paymentGateway: 'razorpay',
-          amount: amountPaise / 100,
-          currency: paymentData.currency || 'INR',
-          paymentStatus: 'CAPTURED',
-          purchaseDate: purchaseDate.toISOString(),
-          startDate: purchaseDate.toISOString(),
-          expiryDate: expiryDate.toISOString(),
-          billingCountry: 'IN',
-          verifiedAt: nowIso,
-          status: 'active',
-        });
-
-        const db = readDB(userId, userEmail);
-        db.profile.subscription = persistRes.subscription || toClientSubscription(canonicalRzp);
-        writeDB(db, userId, userEmail);
-
-        return res.json({
-          success: true,
-          duplicate: persistRes.duplicate,
-          persistentStoreConfigured: getPersistentStoreStatus().configured,
-          message: 'Razorpay Premium subscription verified and restored successfully!',
-          subscription: db.profile.subscription,
-        });
-      }
-
-      // 3. Query PayPal API (Supports Capture/Transaction IDs like 30C21591C7280032W, Order IDs, and Subscription IDs I-...)
-      if (!isSelfAccountLookup) {
-        const ppCreds = getPaypalCredentials();
-        const ppResult = await verifyPayPalIdentifier(cleanId, ppCreds);
-
-        if (ppResult.apiUnavailable) {
-          return res.status(503).json({
-            error: ppResult.code || 'PAYPAL_UNAVAILABLE',
-            message: ppResult.message || 'PayPal verification service is temporarily unavailable. Please try again in a moment.',
-          });
-        }
-
-        if (!ppResult.ok) {
-          if (ppResult.code === 'PAYMENT_REFUNDED' || ppResult.code === 'PAYMENT_REVERSED') {
-            return res.status(400).json({
-              error: ppResult.code,
-              message: ppResult.message,
-            });
-          }
-          if (ppResult.code === 'SUBSCRIPTION_EXPIRED' || ppResult.code === 'SUBSCRIPTION_SUSPENDED') {
-            return res.status(400).json({
-              error: ppResult.code,
-              message: ppResult.message,
-              expiryDate: ppResult.record?.expiryDate,
-            });
-          }
-          if (ppResult.code === 'PAYMENT_NOT_COMPLETED' || ppResult.code === 'UNRECOGNIZED_PLAN_AMOUNT' || ppResult.code === 'INVALID_CURRENCY') {
-            return res.status(400).json({
-              error: ppResult.code,
-              message: ppResult.message,
-            });
-          }
-          // Fall through to 404 if PAYMENT_NOT_FOUND
-        } else if (ppResult.record) {
-          const rec = ppResult.record;
-
-          // Ownership protection: reject if PayPal custom_id belongs to a different Study Planner account
-          if (isRealAccountUserId(rec.customUserId) && rec.customUserId !== userId) {
-            return res.status(403).json({
-              error: 'OWNERSHIP_MISMATCH',
-              message: 'This PayPal payment is associated with a different Study Planner account.',
-            });
-          }
-
-          // Ownership protection when BOTH accounts have real non-internal email addresses that disagree
-          if (
-            isRealNonInternalEmail(rec.payerEmail || undefined) &&
-            isRealNonInternalEmail(userEmail) &&
-            rec.payerEmail!.toLowerCase() !== userEmail!.toLowerCase()
-          ) {
-            return res.status(403).json({
-              error: 'OWNERSHIP_MISMATCH',
-              message: 'The PayPal payer email does not match your signed-in Study Planner account.',
-            });
-          }
-
+        if (msResult.record) {
           const nowIso = new Date().toISOString();
-          const canonicalPayPal: CanonicalSubscriptionRecord = {
+          const canonicalMs: CanonicalSubscriptionRecord = {
             userId,
             userEmail: isRealNonInternalEmail(userEmail) ? userEmail!.trim().toLowerCase() : null,
-            payerId: rec.payerId,
-            payerEmail: rec.payerEmail,
-            transactionId: rec.transactionId,
-            orderId: rec.orderId,
-            captureId: rec.captureId,
-            paypalSubscriptionId: rec.paypalSubscriptionId,
-            subscriptionId: rec.paypalSubscriptionId,
-            billingPlanId: rec.billingPlanId,
-            paymentGateway: 'paypal',
-            plan: rec.plan,
-            grossAmount: rec.grossAmount,
-            currency: rec.currency,
-            paymentStatus: rec.paymentStatus,
-            subscriptionStatus: rec.subscriptionStatus,
-            purchaseDate: rec.purchaseDate,
-            startDate: rec.startDate,
-            expiryDate: rec.expiryDate,
-            nextBillingDate: rec.nextBillingDate,
-            cancelledAt: rec.cancelledAt,
+            providerCustomerId: msResult.record.providerCustomerId,
+            transactionId: msResult.record.transactionId,
+            orderId: msResult.record.orderId,
+            subscriptionId: msResult.record.subscriptionId,
+            paymentGateway: 'microsoft_store',
+            plan: msResult.record.plan,
+            grossAmount: msResult.record.grossAmount,
+            currency: msResult.record.currency,
+            paymentStatus: msResult.record.paymentStatus,
+            subscriptionStatus: msResult.record.subscriptionStatus,
+            purchaseDate: msResult.record.purchaseDate,
+            startDate: msResult.record.startDate,
+            expiryDate: msResult.record.expiryDate,
             billingCountry: 'US',
             verifiedAt: nowIso,
             updatedAt: nowIso,
-            source: 'restore-paypal',
+            source: 'restore-microsoft-store',
           };
 
-          const persistRes = await saveVerifiedEntitlement(canonicalPayPal);
-          if (!persistRes.ok) {
-            return res.status(persistRes.code === 'OWNERSHIP_MISMATCH' ? 403 : 503).json({
-              error: persistRes.code || 'PERSISTENCE_FAILED',
-              message: persistRes.message,
+          const persisted = await persistVerifiedPurchaseRecord(canonicalMs, userId, userEmail);
+          if (!persisted.ok) {
+            return res.status(persisted.statusCode).json({
+              error: persisted.error,
+              message: persisted.message,
             });
           }
 
-          recordSubscriptionInLedger({
-            transactionId: canonicalPayPal.transactionId,
-            orderId: canonicalPayPal.orderId || undefined,
-            captureId: canonicalPayPal.captureId || undefined,
-            paypalSubscriptionId: canonicalPayPal.paypalSubscriptionId || undefined,
-            billingPlanId: canonicalPayPal.billingPlanId || undefined,
-            payerId: canonicalPayPal.payerId || undefined,
-            payerEmail: canonicalPayPal.payerEmail || undefined,
-            userId,
-            ...(isRealNonInternalEmail(userEmail) ? { userEmail } : {}),
-            plan: canonicalPayPal.plan,
-            paymentGateway: 'paypal',
-            amount: canonicalPayPal.grossAmount ?? undefined,
-            currency: canonicalPayPal.currency || 'USD',
-            paymentStatus: canonicalPayPal.paymentStatus || 'COMPLETED',
-            purchaseDate: canonicalPayPal.purchaseDate,
-            startDate: canonicalPayPal.startDate || canonicalPayPal.purchaseDate,
-            expiryDate: canonicalPayPal.expiryDate,
-            nextBillingDate: canonicalPayPal.nextBillingDate || null,
-            cancelledAt: canonicalPayPal.cancelledAt || null,
-            billingCountry: 'US',
-            verifiedAt: nowIso,
-            status: canonicalPayPal.subscriptionStatus,
-          });
-
-          const db = readDB(userId, userEmail);
-          db.profile.subscription = persistRes.subscription || toClientSubscription(canonicalPayPal);
-          writeDB(db, userId, userEmail);
-
           return res.json({
             success: true,
-            duplicate: persistRes.duplicate,
-            persistentStoreConfigured: getPersistentStoreStatus().configured,
-            message:
-              canonicalPayPal.subscriptionStatus === 'cancelled'
-                ? `PayPal ${canonicalPayPal.plan} subscription verified! Access remains active through ${new Date(canonicalPayPal.expiryDate).toLocaleDateString()}.`
-                : `PayPal Premium (${canonicalPayPal.plan}) subscription verified and permanently linked to your account!`,
-            subscription: db.profile.subscription,
+            provider: 'microsoft_store',
+            duplicate: persisted.duplicate,
+            persistentStoreConfigured: persisted.persistentStoreConfigured,
+            message: 'Microsoft Store Premium subscription verified and permanently linked to your account!',
+            subscription: persisted.subscription,
           });
         }
       }
 
+      // 4. Provider-specific verification for PayPal & Razorpay (never assumes a single provider purely from ID format when provider === 'auto')
+      const looksLikeRazorpay = /^(pay_|order_|sub_)/i.test(cleanId);
+      const providersToCheck: Array<'paypal' | 'razorpay'> =
+        requestedProvider === 'paypal'
+          ? ['paypal']
+          : requestedProvider === 'razorpay'
+          ? ['razorpay']
+          : looksLikeRazorpay
+          ? ['razorpay', 'paypal']
+          : ['paypal', 'razorpay'];
+
+      const missingConfigProviders: string[] = [];
+      let sawProviderUnavailable = false;
+      let lastUnavailableMessage: string | undefined;
+
+      for (const provider of providersToCheck) {
+        if (provider === 'razorpay') {
+          const rzpResult = await verifyRazorpayIdentifier(cleanId, getRazorpayCredentials());
+
+          if (rzpResult.ok && rzpResult.record) {
+            const rec = rzpResult.record;
+            if (isRealAccountUserId(rec.customUserId) && rec.customUserId !== userId) {
+              return res.status(403).json({
+                error: 'OWNERSHIP_MISMATCH',
+                message: 'Payment belongs to a different Study Planner account and cannot be attached to your account.',
+              });
+            }
+            if (
+              isRealNonInternalEmail(rec.payerEmail || undefined) &&
+              isRealNonInternalEmail(userEmail) &&
+              rec.payerEmail!.toLowerCase() !== userEmail!.toLowerCase()
+            ) {
+              return res.status(409).json({
+                error: 'ACCOUNT_LINKING_REQUIRED',
+                message:
+                  'Purchase verified on Razorpay, but account linking needs attention: the payer email on this receipt does not match your signed-in email. Please sign in with the email used at checkout.',
+              });
+            }
+
+            const canonicalRzp = buildCanonicalFromRazorpay(rec, userId, userEmail, 'restore-razorpay');
+            const persisted = await persistVerifiedPurchaseRecord(canonicalRzp, userId, userEmail);
+            if (!persisted.ok) {
+              return res.status(persisted.statusCode).json({
+                error: persisted.error,
+                message: persisted.message,
+              });
+            }
+
+            return res.json({
+              success: true,
+              provider: 'razorpay',
+              duplicate: persisted.duplicate,
+              persistentStoreConfigured: persisted.persistentStoreConfigured,
+              message:
+                canonicalRzp.subscriptionStatus === 'cancelled'
+                  ? `Razorpay ${canonicalRzp.plan} subscription verified! Access remains active through ${new Date(canonicalRzp.expiryDate).toLocaleDateString()}.`
+                  : `Razorpay Premium (${canonicalRzp.plan}) subscription verified and permanently linked to your account!`,
+              subscription: persisted.subscription,
+            });
+          }
+
+          if (rzpResult.code === 'RAZORPAY_CONFIG_MISSING') {
+            missingConfigProviders.push('Razorpay');
+            continue;
+          }
+          if (rzpResult.apiUnavailable) {
+            sawProviderUnavailable = true;
+            lastUnavailableMessage = rzpResult.message;
+            continue;
+          }
+          if (rzpResult.code && rzpResult.code !== 'PAYMENT_NOT_FOUND') {
+            return res.status(400).json({
+              error: rzpResult.code,
+              message: rzpResult.message,
+              ...(rzpResult.record?.expiryDate ? { expiryDate: rzpResult.record.expiryDate } : {}),
+            });
+          }
+        }
+
+        if (provider === 'paypal') {
+          const ppResult = await verifyPayPalIdentifier(cleanId, getPaypalCredentials());
+
+          if (ppResult.ok && ppResult.record) {
+            const rec = ppResult.record;
+            if (isRealAccountUserId(rec.customUserId) && rec.customUserId !== userId) {
+              return res.status(403).json({
+                error: 'OWNERSHIP_MISMATCH',
+                message: 'Payment belongs to a different Study Planner account and cannot be attached to your account.',
+              });
+            }
+            if (
+              isRealNonInternalEmail(rec.payerEmail || undefined) &&
+              isRealNonInternalEmail(userEmail) &&
+              rec.payerEmail!.toLowerCase() !== userEmail!.toLowerCase()
+            ) {
+              return res.status(409).json({
+                error: 'ACCOUNT_LINKING_REQUIRED',
+                message:
+                  'Purchase verified on PayPal, but account linking needs attention: the PayPal payer email does not match your signed-in account email. Please sign in with the email used for PayPal checkout.',
+              });
+            }
+
+            const canonicalPayPal = buildCanonicalFromPayPal(rec, userId, userEmail, 'restore-paypal');
+            const persisted = await persistVerifiedPurchaseRecord(canonicalPayPal, userId, userEmail);
+            if (!persisted.ok) {
+              return res.status(persisted.statusCode).json({
+                error: persisted.error,
+                message: persisted.message,
+              });
+            }
+
+            return res.json({
+              success: true,
+              provider: 'paypal',
+              duplicate: persisted.duplicate,
+              persistentStoreConfigured: persisted.persistentStoreConfigured,
+              message:
+                canonicalPayPal.subscriptionStatus === 'cancelled'
+                  ? `PayPal ${canonicalPayPal.plan} subscription verified! Access remains active through ${new Date(canonicalPayPal.expiryDate).toLocaleDateString()}.`
+                  : `PayPal Premium (${canonicalPayPal.plan}) subscription verified and permanently linked to your account!`,
+              subscription: persisted.subscription,
+            });
+          }
+
+          if (ppResult.code === 'PAYPAL_CONFIG_MISSING') {
+            missingConfigProviders.push('PayPal');
+            continue;
+          }
+          if (ppResult.apiUnavailable) {
+            sawProviderUnavailable = true;
+            lastUnavailableMessage = ppResult.message;
+            continue;
+          }
+          if (ppResult.code && ppResult.code !== 'PAYMENT_NOT_FOUND') {
+            return res.status(400).json({
+              error: ppResult.code,
+              message: ppResult.message,
+              ...(ppResult.record?.expiryDate ? { expiryDate: ppResult.record.expiryDate } : {}),
+            });
+          }
+        }
+      }
+
+      if (missingConfigProviders.length === providersToCheck.length) {
+        return res.status(503).json({
+          error: 'SERVER_CREDENTIALS_MISSING',
+          message: `Server verification credentials are missing for ${missingConfigProviders.join(' and ')}. Payment verification cannot be completed on this server until provider credentials are configured.`,
+        });
+      }
+
+      if (sawProviderUnavailable) {
+        return res.status(503).json({
+          error: 'PROVIDER_UNAVAILABLE',
+          message:
+            lastUnavailableMessage ||
+            'Payment provider is temporarily unavailable. Please try again in a few moments.',
+        });
+      }
+
       return res.status(404).json({
-        error: 'TRANSACTION_NOT_FOUND',
-        message: 'Unable to locate a valid, active subscription for the provided Transaction ID, Order ID, or Subscription ID. Please check the ID and try again.',
+        error: 'PAYMENT_NOT_FOUND',
+        message:
+          'Payment ID not found. Please double-check your PayPal Transaction/Order/Subscription ID or Razorpay Payment/Order/Subscription ID, and confirm the matching payment provider is selected.',
       });
     } catch (err: any) {
       console.error('[Restore Subscription Error]:', err);
-      res.status(500).json({ error: err.message || 'Failed to restore subscription' });
+      return res.status(500).json({
+        error: 'RESTORE_INTERNAL_ERROR',
+        message: 'Unable to complete subscription restoration right now. Please try again shortly.',
+      });
     }
   });
 

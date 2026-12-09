@@ -10,12 +10,34 @@ export interface PayPalCredentials {
   yearlyPlanId?: string;
 }
 
+export interface PayPalVerifiedRecord {
+  transactionId: string;
+  orderId: string | null;
+  captureId: string | null;
+  paypalSubscriptionId: string | null;
+  billingPlanId: string | null;
+  payerId: string | null;
+  payerEmail: string | null;
+  customUserId: string | null;
+  plan: 'monthly' | 'yearly';
+  grossAmount: number;
+  currency: string;
+  paymentStatus: string;
+  subscriptionStatus: CanonicalSubscriptionStatus;
+  purchaseDate: string;
+  startDate: string;
+  expiryDate: string;
+  nextBillingDate: string | null;
+  cancelledAt: string | null;
+}
+
 export interface PayPalVerificationResult {
   ok: boolean;
   code?:
     | 'PAYPAL_CONFIG_MISSING'
     | 'PAYPAL_UNAVAILABLE'
     | 'PAYMENT_NOT_FOUND'
+    | 'PAYMENT_PENDING'
     | 'PAYMENT_REFUNDED'
     | 'PAYMENT_REVERSED'
     | 'PAYMENT_NOT_COMPLETED'
@@ -26,26 +48,7 @@ export interface PayPalVerificationResult {
   message?: string;
   apiUnavailable?: boolean;
   isEntitled?: boolean;
-  record?: {
-    transactionId: string;
-    orderId: string | null;
-    captureId: string | null;
-    paypalSubscriptionId: string | null;
-    billingPlanId: string | null;
-    payerId: string | null;
-    payerEmail: string | null;
-    customUserId: string | null;
-    plan: 'monthly' | 'yearly';
-    grossAmount: number;
-    currency: string;
-    paymentStatus: string;
-    subscriptionStatus: CanonicalSubscriptionStatus;
-    purchaseDate: string;
-    startDate: string;
-    expiryDate: string;
-    nextBillingDate: string | null;
-    cancelledAt: string | null;
-  };
+  record?: PayPalVerifiedRecord;
 }
 
 export type FetchLike = typeof fetch;
@@ -424,12 +427,20 @@ export async function verifyPayPalIdentifier(
           message: 'This PayPal payment was reversed and is not eligible for Premium access.',
         };
       }
+      if (captureStatus === 'PENDING') {
+        return {
+          ok: false,
+          code: 'PAYMENT_PENDING',
+          isEntitled: false,
+          message: 'Payment found, but it is still pending completion in PayPal. Please try again once it clears.',
+        };
+      }
       if (captureStatus !== 'COMPLETED') {
         return {
           ok: false,
           code: 'PAYMENT_NOT_COMPLETED',
           isEntitled: false,
-          message: `PayPal payment status is ${captureStatus || 'INCOMPLETE'}. Only completed payments can activate Premium.`,
+          message: `Payment found, but PayPal status is ${captureStatus || 'INCOMPLETE'}. Only completed payments can activate Premium.`,
         };
       }
 
@@ -565,23 +576,49 @@ export async function verifyPayPalIdentifier(
       const orderData = (await orderRes.json()) as any;
       const orderStatus = String(orderData.status || '').toUpperCase().trim();
       const unit = orderData.purchase_units?.[0];
-      const capture = unit?.payments?.captures?.[0];
-      const captureStatus = String(capture?.status || orderStatus).toUpperCase().trim();
+      const captures: any[] = Array.isArray(unit?.payments?.captures) ? unit.payments.captures : [];
+      const refunds: any[] = Array.isArray(unit?.payments?.refunds) ? unit.payments.refunds : [];
 
-      if (captureStatus === 'REFUNDED' || captureStatus === 'PARTIALLY_REFUNDED') {
+      // Check for completed refunds on the order even when orderData.status still reports COMPLETED
+      const hasCompletedRefund = refunds.some(
+        (r) => String(r?.status || '').toUpperCase().trim() === 'COMPLETED'
+      );
+      const refundedCapture = captures.find((c) => {
+        const s = String(c?.status || '').toUpperCase().trim();
+        return s === 'REFUNDED' || s === 'PARTIALLY_REFUNDED';
+      });
+      const reversedCapture = captures.find(
+        (c) => String(c?.status || '').toUpperCase().trim() === 'REVERSED'
+      );
+
+      if (hasCompletedRefund || refundedCapture) {
         return {
           ok: false,
           code: 'PAYMENT_REFUNDED',
           isEntitled: false,
-          message: 'This PayPal order has been refunded and is not eligible for Premium access.',
+          message: 'Refund or reversal detected for this PayPal order. Refunded purchases are not eligible for Premium access.',
         };
       }
-      if (captureStatus === 'REVERSED') {
+      if (reversedCapture) {
         return {
           ok: false,
           code: 'PAYMENT_REVERSED',
           isEntitled: false,
-          message: 'This PayPal order was reversed and is not eligible for Premium access.',
+          message: 'Refund or reversal detected for this PayPal order. Reversed purchases are not eligible for Premium access.',
+        };
+      }
+
+      const capture =
+        captures.find((c) => String(c?.status || '').toUpperCase().trim() === 'COMPLETED') ||
+        captures[0];
+      const captureStatus = String(capture?.status || orderStatus).toUpperCase().trim();
+
+      if (captureStatus === 'PENDING' || orderStatus === 'APPROVED' || orderStatus === 'PAYER_ACTION_REQUIRED') {
+        return {
+          ok: false,
+          code: 'PAYMENT_PENDING',
+          isEntitled: false,
+          message: `Payment found, but PayPal order status is ${captureStatus || orderStatus}. Please complete or wait for the payment to clear.`,
         };
       }
       if (orderStatus !== 'COMPLETED' || captureStatus !== 'COMPLETED') {
@@ -589,7 +626,7 @@ export async function verifyPayPalIdentifier(
           ok: false,
           code: 'PAYMENT_NOT_COMPLETED',
           isEntitled: false,
-          message: `PayPal order status is ${captureStatus || orderStatus}. Only completed payments can activate Premium.`,
+          message: `Payment found, but PayPal order status is ${captureStatus || orderStatus}. Only completed payments can activate Premium.`,
         };
       }
 
@@ -762,6 +799,104 @@ export async function verifyPayPalWebhookSignature(
       verified: false,
       code: 'PAYPAL_UNAVAILABLE',
       message: `PayPal webhook verification failed: ${(err as Error)?.message || 'network error'}`,
+    };
+  }
+}
+
+/**
+ * Best-effort PayPal Transaction Search API lookup by verified payer email (requires Transaction Search permission on the PayPal app).
+ * Never fabricates records; gracefully returns PAYMENT_NOT_FOUND if the PayPal app lacks reporting scope.
+ */
+export async function searchPayPalTransactionByEmail(
+  verifiedEmail: string,
+  creds: PayPalCredentials,
+  options: { fetchImpl?: FetchLike; nowMs?: number } = {}
+): Promise<PayPalVerificationResult> {
+  const cleanEmail = (verifiedEmail || '').trim().toLowerCase();
+  const fetchImpl = options.fetchImpl || fetch;
+  const nowMs = options.nowMs ?? Date.now();
+
+  if (!cleanEmail || !cleanEmail.includes('@')) {
+    return { ok: false, code: 'PAYMENT_NOT_FOUND', message: 'A verified email address is required.' };
+  }
+  if (!creds.clientId || !creds.clientSecret) {
+    return {
+      ok: false,
+      code: 'PAYPAL_CONFIG_MISSING',
+      apiUnavailable: true,
+      message: 'Server verification credentials for PayPal are missing.',
+    };
+  }
+
+  const tokenResult = await getPayPalAccessToken(creds, fetchImpl);
+  if (!tokenResult.ok) {
+    return {
+      ok: false,
+      code: 'PAYPAL_UNAVAILABLE',
+      apiUnavailable: true,
+      message: 'PayPal verification service is temporarily unavailable.',
+    };
+  }
+
+  try {
+    // PayPal Reporting API supports up to 31-day windows per query; check most recent 31 days
+    const endDate = new Date(nowMs).toISOString();
+    const startDate = new Date(nowMs - 30 * 24 * 60 * 60 * 1000).toISOString();
+    const url = `${creds.apiBase}/v1/reporting/transactions?start_date=${encodeURIComponent(startDate)}&end_date=${encodeURIComponent(endDate)}&fields=transaction_info,payer_info&page_size=100`;
+
+    const res = await fetchImpl(url, {
+      headers: {
+        Authorization: `Bearer ${tokenResult.accessToken}`,
+        'Content-Type': 'application/json',
+      },
+    });
+
+    if (res.status === 401 || res.status === 403) {
+      // PayPal app does not have Transaction Search reporting scope enabled — do not treat as fatal outage
+      return { ok: false, code: 'PAYMENT_NOT_FOUND', message: 'PayPal email search scope not enabled.' };
+    }
+    if (!res.ok) {
+      return {
+        ok: false,
+        code: 'PAYPAL_UNAVAILABLE',
+        apiUnavailable: true,
+        message: `PayPal reporting search unavailable (HTTP ${res.status}).`,
+      };
+    }
+
+    const data = (await res.json()) as any;
+    const details: any[] = Array.isArray(data?.transaction_details) ? data.transaction_details : [];
+    const matched = details
+      .filter((item) => {
+        const payerEmail = String(item?.payer_info?.email_address || '').trim().toLowerCase();
+        return payerEmail === cleanEmail;
+      })
+      .sort(
+        (a, b) =>
+          new Date(b?.transaction_info?.transaction_initiation_date || 0).getTime() -
+          new Date(a?.transaction_info?.transaction_initiation_date || 0).getTime()
+      );
+
+    for (const item of matched) {
+      const txId = String(item?.transaction_info?.transaction_id || '').trim();
+      if (!txId) continue;
+      // Re-verify the discovered transaction ID directly via Captures/Orders v2 for authoritative status & refund checks
+      const verified = await verifyPayPalIdentifier(txId, creds, { fetchImpl, nowMs });
+      if (verified.ok && verified.isEntitled) {
+        return verified;
+      }
+      if (verified.code && verified.code !== 'PAYMENT_NOT_FOUND') {
+        return verified;
+      }
+    }
+
+    return { ok: false, code: 'PAYMENT_NOT_FOUND', message: 'No PayPal transactions found for this email.' };
+  } catch (err) {
+    return {
+      ok: false,
+      code: 'PAYPAL_UNAVAILABLE',
+      apiUnavailable: true,
+      message: `PayPal email search unavailable: ${(err as Error)?.message || 'network error'}`,
     };
   }
 }

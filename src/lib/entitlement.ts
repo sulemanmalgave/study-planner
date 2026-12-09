@@ -73,9 +73,10 @@ export function hasPaymentVerificationReference(sub?: Subscription | null): bool
     sub.transactionId,
     sub.subscriptionId,
     sub.paymentId,
-    (sub as any).razorpaySubscriptionId,
-    (sub as any).paypalSubscriptionId,
-    (sub as any).orderId,
+    sub.captureId,
+    sub.razorpaySubscriptionId,
+    sub.paypalSubscriptionId,
+    sub.orderId,
   ];
 
   return candidates.some((val) => {
@@ -126,9 +127,10 @@ export function isEntitlementActive(sub?: Subscription | null): boolean {
 
   const rawStatus = (sub.subscriptionStatus || '').toLowerCase().trim();
   const altStatus = ((sub as any).status || '').toLowerCase().trim();
+  const entitlementStatus = (sub.entitlementStatus || '').toLowerCase().trim();
   const paymentStatus = ((sub as any).paymentStatus || '').toUpperCase().trim();
 
-  // Explicitly free, expired, refunded, revoked, or suspended statuses must NEVER appear active
+  // Explicitly free, expired, refunded, revoked, reversed, pending, or suspended statuses must NEVER appear active
   if (
     rawStatus === 'free' ||
     rawStatus === 'expired' ||
@@ -139,11 +141,17 @@ export function isEntitlementActive(sub?: Subscription | null): boolean {
     altStatus === 'refunded' ||
     altStatus === 'revoked' ||
     altStatus === 'suspended' ||
+    entitlementStatus === 'expired' ||
+    entitlementStatus === 'refunded' ||
+    entitlementStatus === 'reversed' ||
+    entitlementStatus === 'pending' ||
+    entitlementStatus === 'suspended' ||
     paymentStatus === 'REFUNDED' ||
     paymentStatus === 'PARTIALLY_REFUNDED' ||
     paymentStatus === 'REVERSED' ||
     paymentStatus === 'DECLINED' ||
-    paymentStatus === 'VOIDED'
+    paymentStatus === 'VOIDED' ||
+    paymentStatus === 'PENDING'
   ) {
     return false;
   }
@@ -234,6 +242,101 @@ export function getStoredEntitlement(expectedUserId?: string): EntitlementRecord
   }
 
   return null;
+}
+
+export interface DevicePurchaseReference {
+  identifier: string;
+  provider?: 'paypal' | 'razorpay' | 'microsoft_store';
+}
+
+/**
+ * Extracts legitimate stored payment verification references (transactionId, captureId, orderId, subscriptionId)
+ * from local device storage scoped strictly to the current user (or unowned guest checkout on this device)
+ * so Device Entitlement Recovery can re-verify them authoritatively with the server and payment provider.
+ * Never grants Premium directly from these references and never exposes another user's references.
+ */
+export function getDevicePurchaseReferences(expectedUserId?: string): DevicePurchaseReference[] {
+  if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
+    return [];
+  }
+
+  const currentUser = getLocalAuthUser();
+  const currentUid = expectedUserId || currentUser?.userId || currentUser?.uid;
+  const refs: DevicePurchaseReference[] = [];
+  const seen = new Set<string>();
+
+  const normalizeProvider = (raw?: string | null): 'paypal' | 'razorpay' | 'microsoft_store' | undefined => {
+    const val = (raw || '').toLowerCase().trim();
+    if (val === 'paypal' || val === 'razorpay' || val === 'microsoft_store') {
+      return val;
+    }
+    return undefined;
+  };
+
+  const addRef = (val?: string | null, provider?: 'paypal' | 'razorpay' | 'microsoft_store') => {
+    if (typeof val !== 'string') return;
+    const trimmed = val.trim();
+    if (!trimmed || trimmed.length < 4) return;
+    const lower = trimmed.toLowerCase();
+    if (
+      lower === 'null' ||
+      lower === 'undefined' ||
+      lower === 'none' ||
+      lower === 'free' ||
+      lower === 'false' ||
+      lower === 'n/a' ||
+      lower === 'fake' ||
+      lower === 'placeholder' ||
+      lower.startsWith('sim_e71b') ||
+      lower.startsWith('sim_dev') ||
+      lower === 'sim_6dd654f9-91b'
+    ) {
+      return;
+    }
+    if (!seen.has(lower)) {
+      seen.add(lower);
+      refs.push({ identifier: trimmed, provider });
+    }
+  };
+
+  const inspectSub = (sub?: Subscription | null, ownerUid?: string | null) => {
+    if (!sub || isSimulatedSubscription(sub)) return;
+    // Never leak another real user's payment reference into the signed-in user's recovery flow
+    if (ownerUid && isRealUserId(ownerUid) && isRealUserId(currentUid) && ownerUid !== currentUid) {
+      return;
+    }
+    const provider = normalizeProvider(sub.paymentGateway || sub.paymentProvider);
+    addRef(sub.transactionId, provider);
+    addRef(sub.captureId, provider);
+    addRef(sub.paypalSubscriptionId, 'paypal');
+    addRef(sub.razorpaySubscriptionId, 'razorpay');
+    addRef(sub.subscriptionId, provider);
+    addRef(sub.orderId, provider);
+    addRef(sub.paymentId, provider);
+  };
+
+  try {
+    const storedRaw = localStorage.getItem(ENTITLEMENT_STORAGE_KEY);
+    if (storedRaw) {
+      const parsed = JSON.parse(storedRaw) as EntitlementRecord;
+      inspectSub(parsed, parsed?.userId);
+    }
+  } catch {
+    // Ignore malformed local storage
+  }
+
+  try {
+    const dbRaw = localStorage.getItem(DB_STATE_STORAGE_KEY);
+    if (dbRaw) {
+      const parsedDb = JSON.parse(dbRaw);
+      const stateUid = parsedDb?.profile?.userId || parsedDb?.profile?.id;
+      inspectSub(parsedDb?.profile?.subscription, stateUid);
+    }
+  } catch {
+    // Ignore malformed local storage
+  }
+
+  return refs;
 }
 
 /**

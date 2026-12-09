@@ -1,11 +1,22 @@
 export interface Subscription {
   subscriptionStatus: 'free' | 'premium' | 'expired';
   status?: 'active' | 'cancelled' | 'expired' | 'refunded' | 'revoked' | 'suspended' | string | null;
+  entitlementStatus?:
+    | 'active'
+    | 'cancelled_paid_through'
+    | 'expired'
+    | 'refunded'
+    | 'reversed'
+    | 'pending'
+    | 'suspended'
+    | string
+    | null;
   plan: 'free' | 'premium' | 'monthly' | 'yearly' | 'quarterly' | string | null;
-  paymentGateway: 'razorpay' | 'paypal' | string | null;
+  paymentGateway: 'razorpay' | 'paypal' | 'microsoft_store' | string | null;
   transactionId: string | null;
   subscriptionId?: string | null;
   paypalSubscriptionId?: string | null;
+  razorpaySubscriptionId?: string | null;
   orderId?: string | null;
   captureId?: string | null;
   billingPlanId?: string | null;

@@ -1,12 +1,19 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { X, RotateCcw, ShieldCheck, Check, AlertCircle, Loader2, Sparkles, Receipt, HelpCircle, Mail } from 'lucide-react';
+import { X, RotateCcw, ShieldCheck, Check, AlertCircle, Loader2, Receipt } from 'lucide-react';
 import { Subscription } from '../types';
 import { modalBackdropVariants, modalPanelVariants } from '../lib/animations';
-import { getStoredEntitlement, isEntitlementActive, saveStoredEntitlement } from '../lib/entitlement';
+import {
+  getDevicePurchaseReferences,
+  getStoredEntitlement,
+  isEntitlementActive,
+  saveStoredEntitlement,
+} from '../lib/entitlement';
 import { AuthUserProfile, getAuthHeaders } from '../lib/emailAuth';
 import EmailAuthCard from './EmailAuthCard';
 import { useTranslation } from '../lib/i18n';
+
+type RestoreProviderOption = 'auto' | 'paypal' | 'razorpay' | 'microsoft_store';
 
 interface RestoreSubscriptionModalProps {
   isOpen: boolean;
@@ -25,204 +32,273 @@ export default function RestoreSubscriptionModal({
   onAuthSuccess,
   onSignOut,
 }: RestoreSubscriptionModalProps) {
-  const { t, language } = useTranslation();
+  const { language } = useTranslation();
   const [identifier, setIdentifier] = useState('');
+  const [provider, setProvider] = useState<RestoreProviderOption>('auto');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
 
-  // Check account purchases if user is already signed in
-  const handleAccountRestore = async () => {
-    if (isLoading || !authUser) return;
+  const completeRestoration = (
+    subscription: Subscription,
+    message: string,
+    uid?: string,
+    email?: string | null
+  ) => {
+    saveStoredEntitlement(subscription, 'restored', {
+      userId: uid,
+      userEmail: email || undefined,
+    });
+    setSuccessMessage(message);
+    onSuccess(subscription);
+    setTimeout(() => {
+      setIsLoading(false);
+      onClose();
+    }, 1200);
+  };
+
+  // Check purchases by signed-in verified account & email across Firestore, ledger, and configured providers
+  const handleAccountRestore = async (targetUser?: AuthUserProfile | null) => {
+    const activeUser = targetUser || authUser;
+    if (isLoading || !activeUser) return;
     setIsLoading(true);
     setError(null);
     setSuccessMessage(null);
 
     try {
       const authHeaders = getAuthHeaders();
-      const uid = authUser.uid || authUser.userId;
+      const uid = activeUser.uid || activeUser.userId;
+      const email = activeUser.email || undefined;
+      const reqHeaders: Record<string, string> = {
+        ...authHeaders,
+        ...(uid ? { 'x-user-id': uid } : {}),
+        ...(email ? { 'x-user-email': email } : {}),
+      };
+
       const res = await fetch('/api/subscription/account-status', {
         credentials: 'include',
-        headers: {
-          ...authHeaders,
-          ...(uid ? { 'x-user-id': uid } : {}),
-          ...(authUser.email ? { 'x-user-email': authUser.email } : {}),
-        },
+        headers: reqHeaders,
       });
 
-      const data = await res.json();
-      if (data?.verificationUnavailable) {
+      let accountStatusUnavailable = !res.ok;
+      if (res.ok) {
+        const data = await res.json();
+        if (data?.verificationUnavailable) {
+          accountStatusUnavailable = true;
+        } else if (data.hasActiveSubscription && data.subscription && isEntitlementActive(data.subscription)) {
+          completeRestoration(
+            data.subscription,
+            language === 'fr-FR'
+              ? `Abonnement ${data.subscription.plan || 'Premium'} restauré pour ${email || activeUser.displayName || 'votre compte'} !`
+              : `Restored active ${data.subscription.plan || 'Premium'} subscription linked to ${email || activeUser.displayName || 'your account'}!`,
+            uid,
+            email
+          );
+          return;
+        }
+      }
+
+      if (accountStatusUnavailable) {
         setError(
           language === 'fr-FR'
             ? 'Le service de vérification d\'abonnement est temporairement indisponible. Veuillez réessayer dans quelques instants.'
-            : 'Subscription verification service is temporarily unavailable. Please try again in a moment.'
+            : 'Payment verification service is temporarily unavailable. Your existing status is preserved — please try again shortly.'
         );
         return;
       }
 
-      if (res.ok && data.hasActiveSubscription && data.subscription) {
-        saveStoredEntitlement(data.subscription, 'restored', {
-          userId: uid,
-          userEmail: authUser.email || undefined,
-        });
-        setSuccessMessage(
-          language === 'fr-FR'
-            ? `Abonnement ${data.subscription.plan || 'Premium'} restauré pour ${authUser.displayName || authUser.name || 'votre compte'} !`
-            : `Restored active ${data.subscription.plan || 'Premium'} subscription linked to ${authUser.displayName || authUser.name || 'your account'}!`
-        );
-        onSuccess(data.subscription);
-        setTimeout(() => {
-          setIsLoading(false);
-          onClose();
-        }, 1200);
-        return;
-      }
-
-      // Check restore endpoint with authenticated headers
-      const restoreRes = await fetch('/api/subscription/restore', {
+      // Dedicated verified-email purchase search across persistent DB (userEmail + payerEmail) & configured providers
+      const restoreRes = await fetch('/api/subscription/restore-by-email', {
         method: 'POST',
         credentials: 'include',
         headers: {
-          ...authHeaders,
+          ...reqHeaders,
           'Content-Type': 'application/json',
-          ...(uid ? { 'x-user-id': uid } : {}),
-          ...(authUser.email ? { 'x-user-email': authUser.email } : {}),
         },
-        body: JSON.stringify({
-          identifier: uid || authUser.displayName || authUser.name || authUser.email,
-        }),
+        body: JSON.stringify({ email }),
       });
 
-      const restoreData = await restoreRes.json();
-      if (restoreRes.ok && restoreData.success && restoreData.subscription) {
-        saveStoredEntitlement(restoreData.subscription, 'restored', {
-          userId: uid,
-          userEmail: authUser.email || undefined,
-        });
-        setSuccessMessage(
-          language === 'fr-FR'
-            ? `Abonnement restauré pour ${authUser.displayName || authUser.name || 'votre compte'} !`
-            : `Restored subscription linked to ${authUser.displayName || authUser.name || 'your account'}!`
+      const restoreData = await restoreRes.json().catch(() => ({}));
+      if (restoreRes.ok && restoreData.success && restoreData.subscription && isEntitlementActive(restoreData.subscription)) {
+        completeRestoration(
+          restoreData.subscription,
+          restoreData.message ||
+            (language === 'fr-FR'
+              ? `Abonnement restauré pour ${email || activeUser.displayName || 'votre compte'} !`
+              : `Restored subscription linked to ${email || activeUser.displayName || 'your account'}!`),
+          uid,
+          email
         );
-        onSuccess(restoreData.subscription);
-        setTimeout(() => {
-          setIsLoading(false);
-          onClose();
-        }, 1200);
         return;
       }
 
       setError(
         restoreData?.message ||
           (language === 'fr-FR'
-            ? `Aucun abonnement actif trouvé pour ${authUser.displayName || authUser.name || 'ce compte'}. Si vous disposez de votre référence de paiement, saisissez-la ci-dessous.`
-            : `No active Premium subscription found for ${authUser.displayName || authUser.name || 'this account'}. If you have your Razorpay/PayPal Payment ID, enter it below.`)
+            ? `Aucun achat Premium actif trouvé pour ${email || activeUser.displayName || 'ce compte'}. Si vous avez payé avec un autre email ou disposez de votre référence PayPal/Razorpay, saisissez-la ci-dessous.`
+            : `No active Premium purchase found for ${email || activeUser.displayName || 'this account'}. If you paid with another email or have your PayPal/Razorpay receipt ID, enter it below.`)
       );
     } catch (err: any) {
       console.error('[Account Restore Error]', err);
       setError(
         err?.message ||
           (language === 'fr-FR'
-            ? 'Impossible de restaurer avec ce compte. Veuillez essayer avec votre référence de paiement.'
-            : 'Unable to restore with account. Please try entering your Payment ID.')
+            ? 'Impossible de vérifier les achats par email pour le moment. Veuillez réessayer ou saisir votre référence de paiement.'
+            : 'Unable to check purchases by email right now. Please try again or enter your Payment ID below.')
       );
     } finally {
       setIsLoading(false);
     }
   };
 
-  // Verify server-backed entitlement first; only fall back to verified local cache when offline/unavailable
+  // Device Entitlement Recovery:
+  // 1. Check authoritative server account-status
+  // 2. If online and not yet linked, extract legitimate local purchase references and re-verify them with the server/provider
+  // 3. Never trust an editable localStorage boolean alone; only preserve previously server-verified cache during transient outage
   const handleDeviceCheck = async () => {
     setIsLoading(true);
     setError(null);
     setSuccessMessage(null);
 
     const uid = authUser?.userId || authUser?.uid;
+    const email = authUser?.email || undefined;
     if (!uid) {
       setError(
         language === 'fr-FR'
           ? 'Veuillez vous connecter à votre compte avant de vérifier votre abonnement.'
-          : 'Please sign in to your account before checking your subscription.'
+          : 'Please sign in to your account before checking device entitlement.'
       );
       setIsLoading(false);
       return;
     }
 
+    const reqHeaders: Record<string, string> = {
+      ...getAuthHeaders(),
+      'x-user-id': uid,
+      ...(email ? { 'x-user-email': email } : {}),
+    };
+
+    let serverUnavailable = false;
+    let lastSpecificError: string | null = null;
+
     try {
-      const authHeaders = getAuthHeaders();
       const res = await fetch('/api/subscription/account-status', {
         credentials: 'include',
-        headers: {
-          ...authHeaders,
-          'x-user-id': uid,
-          ...(authUser?.email ? { 'x-user-email': authUser.email } : {}),
-        },
+        headers: reqHeaders,
       });
 
-      if (res.ok) {
+      if (!res.ok) {
+        serverUnavailable = true;
+      } else {
         const data = await res.json();
-        if (data.hasActiveSubscription && data.subscription && isEntitlementActive(data.subscription)) {
-          saveStoredEntitlement(data.subscription, 'restored', {
-            userId: uid,
-            userEmail: authUser?.email || undefined,
-          });
-          setSuccessMessage(
+        if (data.verificationUnavailable) {
+          serverUnavailable = true;
+        } else if (data.hasActiveSubscription && data.subscription && isEntitlementActive(data.subscription)) {
+          completeRestoration(
+            data.subscription,
             language === 'fr-FR'
               ? `Abonnement ${data.subscription.plan || 'Premium'} actif vérifié et restauré !`
-              : `Verified active ${data.subscription.plan || 'Premium'} subscription restored!`
+              : `Verified active ${data.subscription.plan || 'Premium'} subscription restored!`,
+            uid,
+            email
           );
-          onSuccess(data.subscription);
-          setTimeout(() => {
+          return;
+        } else {
+          // Account status is online & free/unlinked: check for legitimate stored payment references on this device
+          // and re-verify them authoritatively with the backend + payment provider.
+          const deviceRefs = getDevicePurchaseReferences(uid);
+          for (const ref of deviceRefs) {
+            try {
+              const verifyRes = await fetch('/api/subscription/restore', {
+                method: 'POST',
+                credentials: 'include',
+                headers: {
+                  ...reqHeaders,
+                  'Content-Type': 'application/json',
+                },
+                body: JSON.stringify({
+                  identifier: ref.identifier,
+                  provider: ref.provider || 'auto',
+                }),
+              });
+              const verifyData = await verifyRes.json().catch(() => ({}));
+              if (verifyRes.ok && verifyData.success && verifyData.subscription && isEntitlementActive(verifyData.subscription)) {
+                completeRestoration(
+                  verifyData.subscription,
+                  verifyData.message ||
+                    (language === 'fr-FR'
+                      ? 'Référence d\'achat de l\'appareil revérifiée et liée définitivement à votre compte !'
+                      : 'Device purchase reference re-verified and permanently linked to your account!'),
+                  uid,
+                  email
+                );
+                return;
+              }
+              if (verifyRes.status === 503) {
+                serverUnavailable = true;
+                lastSpecificError = verifyData?.message || null;
+                break;
+              }
+              if (verifyData?.message) {
+                lastSpecificError = verifyData.message;
+              }
+            } catch {
+              serverUnavailable = true;
+              break;
+            }
+          }
+
+          if (!serverUnavailable) {
+            setError(
+              lastSpecificError ||
+                (language === 'fr-FR'
+                  ? 'Aucun achat vérifié trouvé sur cet appareil pour ce compte. Saisissez votre ID de transaction/commande PayPal ou Razorpay ci-dessous pour le lier définitivement.'
+                  : 'No active verified purchase reference was found on this device for your account. Enter your PayPal or Razorpay Payment/Order/Subscription ID below to verify and permanently link it.')
+            );
             setIsLoading(false);
-            onClose();
-          }, 1000);
-          return;
-        }
-        if (data.verified && !data.verificationUnavailable) {
-          setError(
-            language === 'fr-FR'
-              ? 'Aucun abonnement Premium actif trouvé pour ce compte. Saisissez votre identifiant de transaction PayPal ou Razorpay ci-dessous pour le lier définitivement.'
-              : 'No active Premium subscription found for this account yet. Enter your PayPal Transaction ID, Subscription ID, or Razorpay Payment ID below to verify and permanently link it.'
-          );
-          setIsLoading(false);
-          return;
+            return;
+          }
         }
       }
     } catch {
-      // Network/outage fallback below
+      serverUnavailable = true;
     }
 
-    // Offline/outage fallback strictly scoped to verified matching user entitlement
-    const stored = getStoredEntitlement(uid);
-    if (stored && isEntitlementActive(stored)) {
-      setSuccessMessage(
-        language === 'fr-FR'
-          ? `Abonnement ${stored.plan || 'Premium'} actif récupéré (mode hors ligne) !`
-          : `Recovered verified ${stored.plan || 'Premium'} subscription while offline!`
-      );
-      onSuccess(stored);
-      setTimeout(() => {
-        setIsLoading(false);
-        onClose();
-      }, 1000);
-    } else {
+    // Transient server/network outage fallback ONLY: preserve a previously server-verified entitlement scoped strictly to this user
+    if (serverUnavailable) {
+      const stored = getStoredEntitlement(uid);
+      if (stored && isEntitlementActive(stored)) {
+        setSuccessMessage(
+          language === 'fr-FR'
+            ? `Abonnement ${stored.plan || 'Premium'} précédemment vérifié conservé (serveur temporairement indisponible).`
+            : `Preserved previously verified ${stored.plan || 'Premium'} subscription while verification server is temporarily unreachable.`
+        );
+        onSuccess(stored);
+        setTimeout(() => {
+          setIsLoading(false);
+          onClose();
+        }, 1100);
+        return;
+      }
+
       setError(
-        language === 'fr-FR'
-          ? 'Impossible de vérifier votre abonnement pour le moment. Veuillez réessayer ou saisir votre référence de paiement.'
-          : 'Unable to verify your subscription right now. Please try again or enter your Payment ID below.'
+        lastSpecificError ||
+          (language === 'fr-FR'
+            ? 'Le service de vérification est temporairement indisponible. Veuillez réessayer dans quelques instants.'
+            : 'Subscription verification service is temporarily unavailable. Please try again in a moment.')
       );
       setIsLoading(false);
     }
   };
 
-  // Restore via Transaction / Order ID
+  // Restore via Payment ID / Order ID / Transaction ID / Subscription ID
   const handleRestoreWithId = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!identifier.trim()) {
       setError(
         language === 'fr-FR'
           ? 'Veuillez saisir votre référence de paiement ou numéro de commande.'
-          : 'Please enter your Payment ID, Order ID, or Transaction ID.'
+          : 'Please enter your Payment ID, Order ID, Transaction ID, or Subscription ID.'
       );
       return;
     }
@@ -244,10 +320,13 @@ export default function RestoreSubscriptionModal({
         method: 'POST',
         credentials: 'include',
         headers,
-        body: JSON.stringify({ identifier: identifier.trim() }),
+        body: JSON.stringify({
+          identifier: identifier.trim(),
+          provider,
+        }),
       });
 
-      const data = await res.json();
+      const data = await res.json().catch(() => ({}));
       if (!res.ok) {
         throw new Error(
           data.message ||
@@ -258,34 +337,64 @@ export default function RestoreSubscriptionModal({
         );
       }
 
-      if (data.subscription) {
-        saveStoredEntitlement(data.subscription, 'restored', {
-          userId: uid || authUser?.uid || authUser?.userId,
-          userEmail: authUser?.email || undefined,
-        });
-        setSuccessMessage(
+      if (data.subscription && isEntitlementActive(data.subscription)) {
+        completeRestoration(
+          data.subscription,
           data.message ||
             (language === 'fr-FR'
               ? 'Abonnement vérifié et restauré avec succès !'
-              : 'Subscription successfully verified and restored!')
+              : 'Subscription successfully verified and restored!'),
+          uid,
+          authUser?.email
         );
-        onSuccess(data.subscription);
+        return;
       }
 
-      setTimeout(() => {
-        setIsLoading(false);
-        onClose();
-      }, 1500);
+      setError(
+        data.message ||
+          (language === 'fr-FR'
+            ? 'Le paiement a été trouvé mais aucun abonnement actif n\'a pu être activé.'
+            : 'Purchase was located, but no active Premium entitlement could be activated.')
+      );
+      setIsLoading(false);
     } catch (err: any) {
       setError(
         err.message ||
           (language === 'fr-FR'
             ? 'Échec de la restauration de l\'abonnement. Veuillez vérifier votre identifiant.'
-            : 'Failed to restore subscription. Please verify your ID.')
+            : 'Failed to restore subscription. Please verify your ID and provider.')
       );
       setIsLoading(false);
     }
   };
+
+  const getPlaceholder = () => {
+    if (provider === 'paypal') {
+      return language === 'fr-FR'
+        ? 'ex. ID de capture (30C2...), ID commande, ou I-...'
+        : 'e.g. PayPal Capture ID (30C2...), Order ID, or I-...';
+    }
+    if (provider === 'razorpay') {
+      return language === 'fr-FR'
+        ? 'ex. pay_..., order_..., ou sub_...'
+        : 'e.g. pay_..., order_..., or sub_...';
+    }
+    if (provider === 'microsoft_store') {
+      return language === 'fr-FR'
+        ? 'Numéro de commande Microsoft Store (10 chiffres)'
+        : 'Microsoft Store 10-digit Order Number';
+    }
+    return language === 'fr-FR'
+      ? 'ex. ID PayPal (30C2..., I-...) ou Razorpay (pay_..., order_...)'
+      : 'e.g. PayPal Transaction/Order/I-... or Razorpay pay_/order_/sub_';
+  };
+
+  const providerOptions: Array<{ value: RestoreProviderOption; label: string }> = [
+    { value: 'auto', label: language === 'fr-FR' ? 'Auto' : 'Auto' },
+    { value: 'paypal', label: 'PayPal' },
+    { value: 'razorpay', label: 'Razorpay' },
+    { value: 'microsoft_store', label: 'Microsoft Store' },
+  ];
 
   return (
     <AnimatePresence>
@@ -349,31 +458,31 @@ export default function RestoreSubscriptionModal({
             {/* Email Account Verification & Restoration */}
             {authUser ? (
               <div className="p-4 bg-emerald-50/80 border border-emerald-200/90 rounded-2xl space-y-2.5">
-                <div className="flex items-center justify-between">
-                  <div className="flex items-center gap-2 text-xs font-bold text-emerald-950">
-                    <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                    <span>
-                      {language === 'fr-FR' 
-                        ? `Connecté en tant que ${authUser.displayName || authUser.name || 'Étudiant'}` 
-                        : `Signed in as ${authUser.displayName || authUser.name || 'Student'}`}
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-xs font-bold text-emerald-950 min-w-0">
+                    <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span className="truncate">
+                      {language === 'fr-FR'
+                        ? `Connecté : ${authUser.email || authUser.displayName || authUser.name || 'Étudiant'}`
+                        : `Signed in as ${authUser.email || authUser.displayName || authUser.name || 'Student'}`}
                     </span>
                   </div>
-                  <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded-full">
+                  <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded-full shrink-0">
                     {language === 'fr-FR' ? 'Vérifié' : 'Verified'}
                   </span>
                 </div>
                 <button
-                  onClick={handleAccountRestore}
+                  onClick={() => handleAccountRestore(authUser)}
                   disabled={isLoading}
                   type="button"
                   className="w-full py-2.5 bg-[#6750A4] hover:bg-[#523d8c] text-white text-xs font-bold rounded-xl flex items-center justify-center gap-2 transition-all cursor-pointer shadow-xs disabled:opacity-50"
                   id="restore-with-account-btn"
                 >
                   {isLoading ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <RotateCcw className="w-3.5 h-3.5" />}
-                  <span>
-                    {language === 'fr-FR' 
-                      ? `Vérifier les achats pour ${authUser.displayName || authUser.name || 'ce compte'}` 
-                      : `Check Purchases for ${authUser.displayName || authUser.name || 'this account'}`}
+                  <span className="truncate">
+                    {language === 'fr-FR'
+                      ? `Vérifier les achats pour ${authUser.email || authUser.displayName || 'ce compte'}`
+                      : `Check Purchases for ${authUser.email || authUser.displayName || 'this account'}`}
                   </span>
                 </button>
               </div>
@@ -385,22 +494,17 @@ export default function RestoreSubscriptionModal({
                   if (onAuthSuccess) {
                     onAuthSuccess(user, hasActiveSubscription, sub);
                   }
-                  if (hasActiveSubscription && sub) {
-                    saveStoredEntitlement(sub, 'restored', {
-                      userId: user.uid,
-                      userEmail: user.email || undefined,
-                    });
-                    setSuccessMessage(
+                  if (hasActiveSubscription && sub && isEntitlementActive(sub)) {
+                    completeRestoration(
+                      sub,
                       language === 'fr-FR'
-                        ? `Abonnement ${sub.plan || 'Premium'} actif restauré pour ${user.displayName || user.name || 'votre compte'} !`
-                        : `Restored active ${sub.plan || 'Premium'} subscription linked to ${user.displayName || user.name || 'your account'}!`
+                        ? `Abonnement ${sub.plan || 'Premium'} actif restauré pour ${user.email || user.displayName || 'votre compte'} !`
+                        : `Restored active ${sub.plan || 'Premium'} subscription linked to ${user.email || user.displayName || 'your account'}!`,
+                      user.uid || user.userId,
+                      user.email
                     );
-                    onSuccess(sub);
-                    setTimeout(() => {
-                      onClose();
-                    }, 1200);
                   } else {
-                    handleAccountRestore();
+                    handleAccountRestore(user);
                   }
                 }}
                 onSignOut={onSignOut}
@@ -415,8 +519,8 @@ export default function RestoreSubscriptionModal({
               </div>
               <p className="text-[11px] text-[#49454F] leading-relaxed">
                 {language === 'fr-FR'
-                  ? 'Si vous avez précédemment acheté Premium sur ce navigateur ou cet appareil, cliquez ci-dessous pour récupérer automatiquement votre abonnement.'
-                  : 'If you previously purchased Premium on this browser or device, click below to automatically recover your entitlement.'}
+                  ? 'Si vous avez précédemment acheté Premium sur ce navigateur ou cet appareil, cliquez ci-dessous pour revérifier votre référence d\'achat avec le serveur.'
+                  : 'If you previously purchased Premium on this browser or device, click below to re-verify your purchase reference with the server.'}
               </p>
               <button
                 onClick={handleDeviceCheck}
@@ -438,18 +542,39 @@ export default function RestoreSubscriptionModal({
 
             {/* Restore with Receipt / Payment ID Form */}
             <form onSubmit={handleRestoreWithId} className="space-y-3">
-              <div className="space-y-1">
+              <div className="space-y-1.5">
                 <label className="text-xs font-bold text-[#1D1B20] flex items-center gap-1.5">
                   <Receipt className="w-3.5 h-3.5 text-[#6750A4]" />
                   <span>
                     {language === 'fr-FR'
-                      ? 'Restaurer via ID de transaction PayPal, ID d\'abonnement ou référence Razorpay'
-                      : 'Restore via PayPal Transaction ID, Subscription ID, or Payment ID'}
+                      ? 'Restaurer via ID de paiement, commande ou abonnement'
+                      : 'Restore via Payment ID, Order ID, or Subscription ID'}
                   </span>
                 </label>
+
+                <div className="grid grid-cols-4 gap-1 bg-[#F7F9FC] p-1 rounded-xl border border-[#E1E3E1]">
+                  {providerOptions.map((opt) => (
+                    <button
+                      key={opt.value}
+                      type="button"
+                      onClick={() => {
+                        setProvider(opt.value);
+                        setError(null);
+                      }}
+                      className={`py-1.5 px-1.5 text-[11px] font-bold rounded-lg transition-colors cursor-pointer truncate ${
+                        provider === opt.value
+                          ? 'bg-[#6750A4] text-white shadow-xs'
+                          : 'text-[#49454F] hover:bg-white'
+                      }`}
+                    >
+                      {opt.label}
+                    </button>
+                  ))}
+                </div>
+
                 <input
                   type="text"
-                  placeholder={language === 'fr-FR' ? 'ex. 30C21591..., I-..., ou pay_...' : 'e.g. PayPal Transaction ID, I-..., or pay_...'}
+                  placeholder={getPlaceholder()}
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
                   className="w-full px-3 py-2 border border-[#E1E3E1] rounded-xl text-xs text-[#1D1B20] focus:outline-none focus:border-[#6750A4]"
@@ -473,3 +598,4 @@ export default function RestoreSubscriptionModal({
     </AnimatePresence>
   );
 }
+
