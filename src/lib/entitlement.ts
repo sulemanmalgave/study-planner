@@ -4,11 +4,39 @@ import { getAuthHeaders, getLocalAuthUser } from './emailAuth';
 export const ENTITLEMENT_STORAGE_KEY = 'studyflow_premium_entitlement';
 export const DB_STATE_STORAGE_KEY = 'studyflow_db_state';
 
+export type EntitlementResolutionState =
+  | 'loading'
+  | 'verified_free'
+  | 'verified_premium'
+  | 'verification_unavailable';
+
 export interface EntitlementRecord extends Subscription {
   lastVerifiedAt?: string;
   source?: 'payment' | 'restored' | 'cache' | 'server';
   userId?: string;
   userEmail?: string;
+}
+
+/**
+ * Pure state-machine helper that prevents startup Free-plan UI flashes and
+ * prevents downgrading a verified Premium subscriber to Free on transient outages.
+ */
+export function deriveEntitlementState(params: {
+  isChecking: boolean;
+  subscription?: Subscription | null;
+  serverVerified: boolean;
+  verificationUnavailable?: boolean;
+}): EntitlementResolutionState {
+  if (params.isChecking) {
+    return 'loading';
+  }
+  if (isEntitlementActive(params.subscription)) {
+    return 'verified_premium';
+  }
+  if (params.verificationUnavailable || !params.serverVerified) {
+    return 'verification_unavailable';
+  }
+  return 'verified_free';
 }
 
 /**
@@ -130,7 +158,7 @@ export function isEntitlementActive(sub?: Subscription | null): boolean {
   const entitlementStatus = (sub.entitlementStatus || '').toLowerCase().trim();
   const paymentStatus = ((sub as any).paymentStatus || '').toUpperCase().trim();
 
-  // Explicitly free, expired, refunded, revoked, reversed, pending, or suspended statuses must NEVER appear active
+  // Explicitly free, expired, refunded, revoked, reversed, pending, manual-review, or suspended statuses must NEVER appear active
   if (
     rawStatus === 'free' ||
     rawStatus === 'expired' ||
@@ -146,6 +174,7 @@ export function isEntitlementActive(sub?: Subscription | null): boolean {
     entitlementStatus === 'reversed' ||
     entitlementStatus === 'pending' ||
     entitlementStatus === 'suspended' ||
+    entitlementStatus === 'requires_manual_review' ||
     paymentStatus === 'REFUNDED' ||
     paymentStatus === 'PARTIALLY_REFUNDED' ||
     paymentStatus === 'REVERSED' ||
@@ -156,13 +185,16 @@ export function isEntitlementActive(sub?: Subscription | null): boolean {
     return false;
   }
 
-  // Must carry an explicit active, premium, or cancelled-paid-through status
+  // Must carry an explicit active, premium, or cancelled-but-still-paid status
   const isStatusEntitled =
     rawStatus === 'premium' ||
     rawStatus === 'active' ||
     rawStatus === 'cancelled' ||
     altStatus === 'active' ||
-    altStatus === 'cancelled';
+    altStatus === 'cancelled' ||
+    entitlementStatus === 'active' ||
+    entitlementStatus === 'cancelled_but_still_paid' ||
+    entitlementStatus === 'cancelled_paid_through';
 
   if (!isStatusEntitled) return false;
 

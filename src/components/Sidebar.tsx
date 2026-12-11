@@ -14,23 +14,26 @@ import {
   Sparkles,
   Smartphone,
   Mic,
+  ShieldCheck,
   X
 } from 'lucide-react';
 import { UserProfile } from '../types';
 import { drawerVariants, modalBackdropVariants } from '../lib/animations';
 import { AuthUserProfile } from '../lib/emailAuth';
 import { useTranslation } from '../lib/i18n';
-import { isEntitlementActive } from '../lib/entitlement';
+import { isEntitlementActive, EntitlementResolutionState } from '../lib/entitlement';
 
 interface SidebarProps {
   activeTab: string;
   setActiveTab: (tab: string) => void;
   profile: UserProfile;
   isPremium?: boolean;
+  entitlementState?: EntitlementResolutionState;
   onUpgradeClick: () => void;
   isOpen?: boolean;
   onClose?: () => void;
   authUser?: AuthUserProfile | null;
+  isAdmin?: boolean;
   onSignIn?: () => void;
   onSignOut?: () => void;
 }
@@ -40,13 +43,16 @@ export default function Sidebar({
   setActiveTab, 
   profile, 
   isPremium: isPremiumProp,
+  entitlementState,
   onUpgradeClick, 
   isOpen, 
   onClose,
   authUser,
+  isAdmin,
   onSignIn,
   onSignOut,
 }: SidebarProps) {
+  const isCheckingPlan = entitlementState === 'loading';
   const isPremium = typeof isPremiumProp === 'boolean' ? isPremiumProp : isEntitlementActive(profile.subscription);
   const { t, language } = useTranslation();
 
@@ -63,6 +69,9 @@ export default function Sidebar({
     { id: 'progress', label: t('nav.progress'), icon: BarChart3 },
     { id: 'mobile-companion', label: t('nav.mobileCompanion'), icon: Smartphone, isPremiumFeature: true },
     { id: 'settings', label: t('nav.settings'), icon: Settings },
+    ...(isAdmin
+      ? [{ id: 'admin-ops', label: language === 'fr-FR' ? 'Opérations Admin' : 'Subscription Ops', icon: ShieldCheck }]
+      : []),
   ];
 
   const handleItemClick = (id: string) => {
@@ -146,7 +155,7 @@ export default function Sidebar({
                   <IconComponent className={`w-4 h-4 shrink-0 transition-transform duration-200 group-hover:scale-110 ${isActive ? 'text-[#21005D]' : 'text-[#49454F]'}`} />
                   <span className="truncate">{item.label}</span>
                 </div>
-                {item.isPremiumFeature && !isPremium && (
+                {item.isPremiumFeature && !isPremium && !isCheckingPlan && (
                   <span className="relative z-10 px-1.5 py-0.5 text-[8px] font-black bg-[#6750A4] text-white rounded uppercase tracking-wider shrink-0 shadow-2xs">
                     PRO
                   </span>
@@ -159,8 +168,16 @@ export default function Sidebar({
 
       {/* Bottom section with Premium Card and Profile */}
       <div className="pt-3 border-t border-[#E1E3E1] flex flex-col gap-3 mt-4" id={isDrawer ? "drawer-bottom-section" : "sidebar-bottom-section"}>
-        {/* Premium Upgrade or Premium Active Card */}
-        {isPremium ? (
+        {/* Premium Upgrade, Verifying, or Premium Active Card */}
+        {isCheckingPlan ? (
+          <div
+            className="p-3 bg-slate-50 border border-slate-200/80 rounded-2xl flex items-center gap-2 text-slate-600"
+            id={isDrawer ? "drawer-plan-checking-card" : "sidebar-plan-checking-card"}
+          >
+            <div className="w-3.5 h-3.5 rounded-full border-2 border-[#6750A4]/30 border-t-[#6750A4] animate-spin shrink-0" />
+            <span className="text-xs font-semibold">Checking plan...</span>
+          </div>
+        ) : isPremium ? (
           <div 
             onClick={() => {
               onUpgradeClick();
@@ -228,7 +245,11 @@ export default function Sidebar({
               {authUser?.displayName || profile.name}
             </h4>
             <div className="mt-1 flex items-center justify-between gap-1">
-              {isPremium ? (
+              {isCheckingPlan ? (
+                <span className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[8px] font-semibold bg-slate-100 text-slate-500 border border-slate-200 uppercase tracking-wider">
+                  Checking...
+                </span>
+              ) : isPremium ? (
                 <span className="inline-flex items-center px-1.5 py-0.5 rounded-md text-[8px] font-black bg-[#EADDFF] text-[#21005D] border border-[#D0BCFF] uppercase tracking-wider" id={isDrawer ? "drawer-badge-premium" : "sidebar-badge-premium"}>
                   Premium
                 </span>

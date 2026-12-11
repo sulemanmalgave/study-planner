@@ -1,22 +1,31 @@
 export interface Subscription {
+  subscriptionRecordId?: string | null;
   subscriptionStatus: 'free' | 'premium' | 'expired';
   status?: 'active' | 'cancelled' | 'expired' | 'refunded' | 'revoked' | 'suspended' | string | null;
   entitlementStatus?:
     | 'active'
+    | 'cancelled_but_still_paid'
     | 'cancelled_paid_through'
     | 'expired'
     | 'refunded'
     | 'reversed'
     | 'pending'
     | 'suspended'
+    | 'verification_unavailable'
+    | 'requires_manual_review'
     | string
     | null;
   plan: 'free' | 'premium' | 'monthly' | 'yearly' | 'quarterly' | string | null;
   paymentGateway: 'razorpay' | 'paypal' | 'microsoft_store' | string | null;
+  billingType?: 'one_time' | 'recurring' | null;
+  providerMode?: 'live' | 'sandbox' | null;
   transactionId: string | null;
   subscriptionId?: string | null;
   paypalSubscriptionId?: string | null;
   razorpaySubscriptionId?: string | null;
+  microsoftStoreTransactionId?: string | null;
+  microsoftStoreOrderId?: string | null;
+  productId?: string | null;
   orderId?: string | null;
   captureId?: string | null;
   billingPlanId?: string | null;
@@ -25,6 +34,7 @@ export interface Subscription {
   grossAmount?: number | null;
   currency?: string | null;
   paymentStatus?: string | null;
+  refundStatus?: 'none' | 'partial' | 'refunded' | 'reversed' | string | null;
   purchaseDate: string | null;
   startDate?: string | null;
   expiryDate: string | null;
@@ -147,6 +157,9 @@ export interface AudioLecture {
   section?: string; // Section / Chapter
   title: string; // Topic / Lecture Title
   audioDataUrl?: string; // Base64 or IndexedDB audio storage reference
+  storageKey?: string; // Permanent cloud storage object key
+  storageUrl?: string; // Permanent cloud storage URL / stream path
+  audioUrl?: string; // Authenticated playback URL
   originalFileName: string;
   fileSize?: number; // bytes
   fileType?: string; // e.g., "audio/mp3", "audio/m4a"

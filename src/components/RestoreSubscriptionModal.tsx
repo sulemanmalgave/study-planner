@@ -1,6 +1,6 @@
 import React, { useState } from 'react';
 import { motion, AnimatePresence } from 'motion/react';
-import { X, RotateCcw, ShieldCheck, Check, AlertCircle, Loader2, Receipt } from 'lucide-react';
+import { X, RotateCcw, ShieldCheck, Check, AlertCircle, Loader2, Receipt, LifeBuoy, Copy } from 'lucide-react';
 import { Subscription } from '../types';
 import { modalBackdropVariants, modalPanelVariants } from '../lib/animations';
 import {
@@ -13,7 +13,7 @@ import { AuthUserProfile, getAuthHeaders } from '../lib/emailAuth';
 import EmailAuthCard from './EmailAuthCard';
 import { useTranslation } from '../lib/i18n';
 
-type RestoreProviderOption = 'auto' | 'paypal' | 'razorpay' | 'microsoft_store';
+type RestoreProviderOption = 'auto' | 'paypal' | 'razorpay';
 
 interface RestoreSubscriptionModalProps {
   isOpen: boolean;
@@ -37,7 +37,19 @@ export default function RestoreSubscriptionModal({
   const [provider, setProvider] = useState<RestoreProviderOption>('auto');
   const [isLoading, setIsLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [lastErrorCode, setLastErrorCode] = useState<string | null>(null);
   const [successMessage, setSuccessMessage] = useState<string | null>(null);
+  const [manualReviewNeeded, setManualReviewNeeded] = useState(false);
+  const [verificationUnavailable, setVerificationUnavailable] = useState(false);
+
+  // Support escalation form state
+  const [showEscalationForm, setShowEscalationForm] = useState(false);
+  const [escalationTxId, setEscalationTxId] = useState('');
+  const [escalationNote, setEscalationNote] = useState('');
+  const [isSubmittingTicket, setIsSubmittingTicket] = useState(false);
+  const [ticketError, setTicketError] = useState<string | null>(null);
+  const [submittedRefCode, setSubmittedRefCode] = useState<string | null>(null);
+  const [copiedRef, setCopiedRef] = useState(false);
 
   const completeRestoration = (
     subscription: Subscription,
@@ -306,6 +318,8 @@ export default function RestoreSubscriptionModal({
     setIsLoading(true);
     setError(null);
     setSuccessMessage(null);
+    setManualReviewNeeded(false);
+    setVerificationUnavailable(false);
 
     try {
       const uid = authUser?.uid || authUser?.userId;
@@ -328,12 +342,33 @@ export default function RestoreSubscriptionModal({
 
       const data = await res.json().catch(() => ({}));
       if (!res.ok) {
+        setLastErrorCode(data?.error || data?.code || `HTTP_${res.status}`);
+        if (
+          data?.requiresManualVerification ||
+          data?.entitlementStatus === 'requires_manual_review' ||
+          data?.error === 'ACCOUNT_LINKING_REQUIRED' ||
+          data?.error === 'OWNERSHIP_MISMATCH' ||
+          data?.error === 'MICROSOFT_STORE_NOT_CONFIGURED'
+        ) {
+          setManualReviewNeeded(true);
+        }
+        if (
+          res.status === 503 ||
+          data?.verificationUnavailable ||
+          data?.entitlementStatus === 'verification_unavailable' ||
+          data?.error === 'PROVIDER_UNAVAILABLE' ||
+          data?.error === 'STORE_UNAVAILABLE' ||
+          data?.error === 'SERVER_CREDENTIALS_MISSING'
+        ) {
+          setVerificationUnavailable(true);
+        }
+        setEscalationTxId(identifier.trim());
         throw new Error(
           data.message ||
             data.error ||
             (language === 'fr-FR'
-              ? 'Impossible de restaurer l\'abonnement avec cet identifiant.'
-              : 'Unable to restore subscription with this identifier.')
+              ? 'Impossible de vérifier l\'abonnement avec cet identifiant pour le moment.'
+              : 'Unable to verify subscription with this identifier right now.')
         );
       }
 
@@ -361,11 +396,77 @@ export default function RestoreSubscriptionModal({
       setError(
         err.message ||
           (language === 'fr-FR'
-            ? 'Échec de la restauration de l\'abonnement. Veuillez vérifier votre identifiant.'
-            : 'Failed to restore subscription. Please verify your ID and provider.')
+            ? 'Impossible de vérifier l\'abonnement. Veuillez vérifier votre identifiant ou réessayer.'
+            : 'Unable to verify subscription. Please check your receipt ID or try again shortly.')
       );
       setIsLoading(false);
     }
+  };
+
+  const handleSubmitSupportRequest = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const txToSubmit = (escalationTxId || identifier).trim();
+    if (!txToSubmit || txToSubmit.length < 4) {
+      setTicketError(
+        language === 'fr-FR'
+          ? 'Veuillez saisir votre identifiant de reçu ou de commande (au moins 4 caractères).'
+          : 'Please enter your receipt, transaction, order, or subscription ID (at least 4 characters).'
+      );
+      return;
+    }
+
+    setIsSubmittingTicket(true);
+    setTicketError(null);
+    try {
+      const uid = authUser?.uid || authUser?.userId;
+      const headers: Record<string, string> = {
+        ...getAuthHeaders(),
+        'Content-Type': 'application/json',
+      };
+      if (uid) headers['x-user-id'] = uid;
+      if (authUser?.email) headers['x-user-email'] = authUser.email;
+
+      const res = await fetch('/api/subscription/support-request', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({
+          transactionId: txToSubmit,
+          provider,
+          note: escalationNote.trim(),
+          restoreErrorCode: lastErrorCode,
+        }),
+      });
+
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !data.referenceCode) {
+        throw new Error(
+          data.message ||
+            (language === 'fr-FR'
+              ? 'Impossible d\'enregistrer la demande de vérification pour le moment.'
+              : 'Unable to log your verification request right now.')
+        );
+      }
+
+      setSubmittedRefCode(data.referenceCode);
+      setShowEscalationForm(false);
+    } catch (err: any) {
+      setTicketError(
+        err?.message ||
+          (language === 'fr-FR'
+            ? 'Erreur lors de l\'envoi de la demande.'
+            : 'Error submitting verification request.')
+      );
+    } finally {
+      setIsSubmittingTicket(false);
+    }
+  };
+
+  const handleCopyRef = () => {
+    if (!submittedRefCode) return;
+    navigator.clipboard?.writeText(submittedRefCode).catch(() => {});
+    setCopiedRef(true);
+    setTimeout(() => setCopiedRef(false), 1800);
   };
 
   const getPlaceholder = () => {
@@ -379,11 +480,6 @@ export default function RestoreSubscriptionModal({
         ? 'ex. pay_..., order_..., ou sub_...'
         : 'e.g. pay_..., order_..., or sub_...';
     }
-    if (provider === 'microsoft_store') {
-      return language === 'fr-FR'
-        ? 'Numéro de commande Microsoft Store (10 chiffres)'
-        : 'Microsoft Store 10-digit Order Number';
-    }
     return language === 'fr-FR'
       ? 'ex. ID PayPal (30C2..., I-...) ou Razorpay (pay_..., order_...)'
       : 'e.g. PayPal Transaction/Order/I-... or Razorpay pay_/order_/sub_';
@@ -393,7 +489,6 @@ export default function RestoreSubscriptionModal({
     { value: 'auto', label: language === 'fr-FR' ? 'Auto' : 'Auto' },
     { value: 'paypal', label: 'PayPal' },
     { value: 'razorpay', label: 'Razorpay' },
-    { value: 'microsoft_store', label: 'Microsoft Store' },
   ];
 
   return (
@@ -442,10 +537,148 @@ export default function RestoreSubscriptionModal({
             </div>
 
             {error && (
-              <div className="p-3 bg-red-50 border border-red-200 rounded-xl text-xs text-red-700 flex items-start gap-2">
-                <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
-                <span>{error}</span>
+              <div
+                className={`p-3 rounded-xl text-xs flex items-start gap-2 border ${
+                  verificationUnavailable || manualReviewNeeded
+                    ? 'bg-amber-50 border-amber-200 text-amber-900'
+                    : 'bg-red-50 border-red-200 text-red-700'
+                }`}
+              >
+                <AlertCircle
+                  className={`w-4 h-4 shrink-0 mt-0.5 ${
+                    verificationUnavailable || manualReviewNeeded ? 'text-amber-600' : 'text-red-600'
+                  }`}
+                />
+                <div className="space-y-1.5 flex-1 min-w-0">
+                  <div className="font-semibold">
+                    {verificationUnavailable
+                      ? language === 'fr-FR'
+                        ? 'Vérification temporairement indisponible'
+                        : 'Unable to verify right now'
+                      : manualReviewNeeded
+                        ? language === 'fr-FR'
+                          ? 'Vérification manuelle requise'
+                          : 'Manual review required'
+                        : null}
+                  </div>
+                  <p>{error}</p>
+                  {authUser && !submittedRefCode && (
+                    <div className="pt-1.5 border-t border-current/15 flex items-center justify-between gap-2 flex-wrap">
+                      <span className="text-[11px] opacity-90 font-mono tabular-nums">
+                        {language === 'fr-FR' ? 'ID Compte : ' : 'Account ID: '}
+                        {authUser.userId || authUser.uid}
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setEscalationTxId((prev) => prev || identifier.trim());
+                          setShowEscalationForm((v) => !v);
+                          setTicketError(null);
+                        }}
+                        className="inline-flex items-center gap-1 text-[11px] font-bold underline cursor-pointer whitespace-nowrap"
+                      >
+                        <LifeBuoy className="w-3.5 h-3.5" />
+                        <span>
+                          {language === 'fr-FR'
+                            ? 'Demander une vérification manuelle'
+                            : 'Submit Verification Request'}
+                        </span>
+                      </button>
+                    </div>
+                  )}
+                </div>
               </div>
+            )}
+
+            {submittedRefCode && (
+              <div className="p-3.5 bg-emerald-50 border border-emerald-200 rounded-xl text-xs text-emerald-900 space-y-2">
+                <div className="flex items-center justify-between gap-2">
+                  <div className="flex items-center gap-1.5 font-bold">
+                    <Check className="w-4 h-4 text-emerald-600 shrink-0" />
+                    <span>
+                      {language === 'fr-FR'
+                        ? 'Demande de vérification enregistrée'
+                        : 'Verification Request Logged'}
+                    </span>
+                  </div>
+                  <button
+                    type="button"
+                    onClick={handleCopyRef}
+                    className="inline-flex items-center gap-1 px-2 py-0.5 bg-white border border-emerald-200 rounded-md font-mono tabular-nums font-bold text-[11px] text-emerald-800 hover:bg-emerald-100/50 cursor-pointer"
+                  >
+                    <span>{submittedRefCode}</span>
+                    <Copy className="w-3 h-3" />
+                    {copiedRef && <span className="text-[10px]">{language === 'fr-FR' ? 'Copié' : 'Copied'}</span>}
+                  </button>
+                </div>
+                <p className="text-[11px] text-emerald-800 leading-relaxed">
+                  {language === 'fr-FR'
+                    ? 'Votre identifiant de compte et votre reçu ont été transmis en toute sécurité à notre file d\'assistance. Vos données d\'étude restent entièrement protégées pendant la vérification.'
+                    : 'Your permanent Account ID and receipt have been securely logged for administrator verification. Your study data remains completely safe while we review it.'}
+                </p>
+              </div>
+            )}
+
+            {showEscalationForm && authUser && !submittedRefCode && (
+              <form
+                onSubmit={handleSubmitSupportRequest}
+                className="p-3.5 bg-[#F7F9FC] border border-[#E1E3E1] rounded-2xl space-y-2.5"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="text-xs font-bold text-[#1D1B20]">
+                    {language === 'fr-FR'
+                      ? 'Envoyer au support pour vérification'
+                      : 'Log Verification Request with Support'}
+                  </span>
+                  <span className="text-[10px] font-mono tabular-nums text-[#49454F]">
+                    {authUser.userId || authUser.uid}
+                  </span>
+                </div>
+                {ticketError && (
+                  <p className="text-[11px] text-red-700 bg-red-50 border border-red-200 rounded-lg px-2.5 py-1.5">
+                    {ticketError}
+                  </p>
+                )}
+                <input
+                  type="text"
+                  value={escalationTxId}
+                  onChange={(e) => setEscalationTxId(e.target.value)}
+                  placeholder={
+                    language === 'fr-FR'
+                      ? 'ID de reçu PayPal ou Razorpay'
+                      : 'PayPal or Razorpay Receipt / Order ID'
+                  }
+                  className="w-full px-3 py-2 bg-white border border-[#E1E3E1] rounded-xl text-xs font-mono text-[#1D1B20] focus:outline-none focus:border-[#6750A4]"
+                />
+                <textarea
+                  rows={2}
+                  value={escalationNote}
+                  onChange={(e) => setEscalationNote(e.target.value)}
+                  placeholder={
+                    language === 'fr-FR'
+                      ? 'Détails utiles (email PayPal différent, date d\'achat, Microsoft Store...)'
+                      : 'Optional details (different PayPal email, purchase date, Microsoft Store app...)'
+                  }
+                  className="w-full px-3 py-2 bg-white border border-[#E1E3E1] rounded-xl text-xs text-[#1D1B20] focus:outline-none focus:border-[#6750A4] resize-none"
+                />
+                <div className="flex items-center justify-end gap-2">
+                  <button
+                    type="button"
+                    onClick={() => setShowEscalationForm(false)}
+                    className="px-3 py-1.5 text-xs font-semibold text-[#49454F] hover:text-[#1D1B20] cursor-pointer"
+                  >
+                    {language === 'fr-FR' ? 'Annuler' : 'Cancel'}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isSubmittingTicket}
+                    className="px-3.5 py-1.5 bg-[#6750A4] hover:bg-[#523d8c] text-white text-xs font-bold rounded-xl inline-flex items-center gap-1.5 cursor-pointer disabled:opacity-50"
+                  >
+                    {isSubmittingTicket && <Loader2 className="w-3.5 h-3.5 animate-spin" />}
+                    <span>{language === 'fr-FR' ? 'Envoyer la demande' : 'Submit Request'}</span>
+                  </button>
+                </div>
+              </form>
             )}
 
             {successMessage && (
@@ -552,7 +785,7 @@ export default function RestoreSubscriptionModal({
                   </span>
                 </label>
 
-                <div className="grid grid-cols-4 gap-1 bg-[#F7F9FC] p-1 rounded-xl border border-[#E1E3E1]">
+                <div className="grid grid-cols-3 gap-1 bg-[#F7F9FC] p-1 rounded-xl border border-[#E1E3E1]">
                   {providerOptions.map((opt) => (
                     <button
                       key={opt.value}
@@ -561,7 +794,7 @@ export default function RestoreSubscriptionModal({
                         setProvider(opt.value);
                         setError(null);
                       }}
-                      className={`py-1.5 px-1.5 text-[11px] font-bold rounded-lg transition-colors cursor-pointer truncate ${
+                      className={`py-1.5 px-2 text-[11px] font-bold rounded-lg transition-colors cursor-pointer truncate ${
                         provider === opt.value
                           ? 'bg-[#6750A4] text-white shadow-xs'
                           : 'text-[#49454F] hover:bg-white'
@@ -577,8 +810,13 @@ export default function RestoreSubscriptionModal({
                   placeholder={getPlaceholder()}
                   value={identifier}
                   onChange={(e) => setIdentifier(e.target.value)}
-                  className="w-full px-3 py-2 border border-[#E1E3E1] rounded-xl text-xs text-[#1D1B20] focus:outline-none focus:border-[#6750A4]"
+                  className="w-full px-3 py-2 border border-[#E1E3E1] rounded-xl text-xs font-mono text-[#1D1B20] focus:outline-none focus:border-[#6750A4]"
                 />
+                <p className="text-[11px] text-[#49454F] leading-snug">
+                  {language === 'fr-FR'
+                    ? 'Installé via le Microsoft Store ? Les achats intégrés utilisent PayPal (International) ou Razorpay (Inde) — saisissez votre reçu PayPal ou Razorpay ci-dessus.'
+                    : 'Installed from the Microsoft Store? In-app Premium upgrades use PayPal (International) or Razorpay (India) — enter your PayPal or Razorpay receipt ID above.'}
+                </p>
               </div>
 
               <button

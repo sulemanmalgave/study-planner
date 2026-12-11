@@ -1,19 +1,184 @@
 rules_version = '2';
 
+// Study Planner Production Firestore Security Rules
+// - Owner-isolated read/write for student workspaces and uploaded study material metadata.
+// - Complete client-SDK denial for all billing, identity, webhook, support, reconciliation,
+//   and admin audit collections (managed exclusively by the verified server via Firebase Admin SDK).
+// - Strict schema, field-whitelist, and document-ID validation to prevent data corruption or spoofing.
+
 service cloud.firestore {
   match /databases/{database}/documents {
-    // Default deny catch-all
+
+    // =========================================================================
+    // Helper Functions
+    // =========================================================================
+
+    function isSignedIn() {
+      return request.auth != null && request.auth.uid != null;
+    }
+
+    function isValidId(id) {
+      return id is string
+        && id.size() >= 1
+        && id.size() <= 128
+        && id.matches('^[a-zA-Z0-9_\\-\\.]+$');
+    }
+
+    function isOwner(userId) {
+      return isSignedIn() && request.auth.uid == userId && isValidId(userId);
+    }
+
+    function isNonEmptyString(val, maxLen) {
+      return val is string && val.size() >= 1 && val.size() <= maxLen;
+    }
+
+    function isOptionalString(data, field, maxLen) {
+      return !(field in data) || data[field] == null || (data[field] is string && data[field].size() <= maxLen);
+    }
+
+    function isValidWorkspace(data) {
+      return data is map
+        && data.keys().hasOnly([
+          'profile',
+          'courses',
+          'timetable',
+          'assignments',
+          'exams',
+          'notes',
+          'studySessions',
+          'audioLectures',
+          'studyMaterials',
+          'updatedAt',
+          'userId',
+          'lastSyncedAt'
+        ])
+        && data.profile is map
+        && data.courses is list
+        && data.courses.size() <= 200
+        && data.timetable is list
+        && data.timetable.size() <= 500
+        && data.assignments is list
+        && data.assignments.size() <= 2000
+        && data.exams is list
+        && data.exams.size() <= 500
+        && data.notes is list
+        && data.notes.size() <= 2000
+        && data.studySessions is list
+        && data.studySessions.size() <= 5000
+        && (!('audioLectures' in data) || (data.audioLectures is list && data.audioLectures.size() <= 500))
+        && (!('studyMaterials' in data) || (data.studyMaterials is list && data.studyMaterials.size() <= 1000))
+        && isOptionalString(data, 'updatedAt', 64)
+        && isOptionalString(data, 'lastSyncedAt', 64)
+        && (!('userId' in data) || data.userId == null || data.userId == request.auth.uid);
+    }
+
+    function isValidStudyMaterial(data, userId, materialId) {
+      return data is map
+        && data.keys().hasOnly([
+          'id',
+          'userId',
+          'subjectId',
+          'subjectName',
+          'topic',
+          'name',
+          'originalFileName',
+          'fileType',
+          'mimeType',
+          'fileSize',
+          'storagePath',
+          'uploadedAt',
+          'createdAt',
+          'updatedAt'
+        ])
+        && isNonEmptyString(data.id, 128)
+        && data.id == materialId
+        && (!('userId' in data) || data.userId == null || data.userId == userId)
+        && isOptionalString(data, 'subjectId', 128)
+        && isNonEmptyString(data.subjectName, 200)
+        && isOptionalString(data, 'topic', 200)
+        && isNonEmptyString(data.name, 255)
+        && isNonEmptyString(data.originalFileName, 255)
+        && isNonEmptyString(data.fileType, 32)
+        && isNonEmptyString(data.mimeType, 128)
+        && data.fileSize is number
+        && data.fileSize >= 0
+        && data.fileSize <= 104857600
+        && isNonEmptyString(data.storagePath, 512)
+        && isNonEmptyString(data.uploadedAt, 64)
+        && isOptionalString(data, 'createdAt', 64)
+        && isOptionalString(data, 'updatedAt', 64);
+    }
+
+    // =========================================================================
+    // Default Deny Catch-All
+    // =========================================================================
+
     match /{document=**} {
       allow read, write: if false;
     }
 
-    // User workspaces collection
+    // =========================================================================
+    // Student Workspaces (Owner-Isolated with Schema Validation)
+    // =========================================================================
+
     match /workspaces/{userId} {
-      allow read, write: if request.auth != null && request.auth.uid == userId;
+      allow get: if isOwner(userId);
+      allow list: if false;
+      allow create, update: if isOwner(userId) && isValidWorkspace(request.resource.data);
+      allow delete: if isOwner(userId);
 
       match /studyMaterials/{materialId} {
-        allow read, write: if request.auth != null && request.auth.uid == userId;
+        allow get, list: if isOwner(userId);
+        allow create, update: if isOwner(userId)
+          && isValidId(materialId)
+          && isValidStudyMaterial(request.resource.data, userId, materialId);
+        allow delete: if isOwner(userId) && isValidId(materialId);
       }
+    }
+
+    // =========================================================================
+    // Server-Authoritative Collections (Client SDK Access Strictly Denied)
+    // Accessed exclusively via verified backend APIs using Firebase Admin SDK.
+    // =========================================================================
+
+    match /users/{userId} {
+      allow read, write: if false;
+    }
+
+    match /sessions/{tokenHash} {
+      allow read, write: if false;
+    }
+
+    match /subscriptions/{userId} {
+      allow read, write: if false;
+    }
+
+    match /payment_transactions/{transactionId} {
+      allow read, write: if false;
+    }
+
+    match /webhookEvents/{eventKey} {
+      allow read, write: if false;
+    }
+
+    match /pendingOrders/{orderId} {
+      allow read, write: if false;
+    }
+
+    match /migrationRecords/{migrationId} {
+      allow read, write: if false;
+    }
+
+    match /supportRequests/{ticketId} {
+      allow read, write: if false;
+    }
+
+    match /reconciliationRuns/{runId} {
+      allow read, write: if false;
+    }
+
+    match /adminAuditLogs/{auditId} {
+      allow read, write: if false;
     }
   }
 }

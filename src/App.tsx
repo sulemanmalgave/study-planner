@@ -35,6 +35,7 @@ import PrivacyPolicyView from './components/PrivacyPolicyView';
 import MobileCompanionView from './components/MobileCompanionView';
 import MobilePairingPage from './components/MobilePairingPage';
 import MobileHomeView from './components/MobileHomeView';
+import AdminOperationsView from './components/AdminOperationsView';
 
 import UpgradeModal from './components/UpgradeModal';
 import QuickAddModal from './components/QuickAddModal';
@@ -95,6 +96,8 @@ import {
   fetchAccountEntitlementDetailed,
   isRealUserId,
   createFreeSubscription,
+  EntitlementResolutionState,
+  deriveEntitlementState,
 } from './lib/entitlement';
 
 export default function App() {
@@ -129,10 +132,43 @@ export default function App() {
   const [dataReady, setDataReady] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [authUser, setAuthUser] = useState<AuthUserProfile | null>(() => getLocalAuthUser());
+  const [isAdmin, setIsAdmin] = useState<boolean>(false);
   const [isCheckingSession, setIsCheckingSession] = useState<boolean>(true);
+  const [entitlementState, setEntitlementState] = useState<EntitlementResolutionState>('loading');
   const [isEmailAuthOpen, setIsEmailAuthOpen] = useState<boolean>(false);
   const [migrationSummary, setMigrationSummary] = useState<ExistingUserDataSummary | null>(null);
   const [isMigrationModalOpen, setIsMigrationModalOpen] = useState<boolean>(false);
+
+  // Check server-authoritative admin privileges for the signed-in user (never exposes admin UI to students)
+  useEffect(() => {
+    let active = true;
+    if (!authUser) {
+      setIsAdmin(false);
+      setActiveTab((prev) => (prev === 'admin-ops' ? 'dashboard' : prev));
+      return;
+    }
+
+    fetch('/api/admin/me', {
+      credentials: 'include',
+      headers: getAuthHeaders(),
+    })
+      .then((res) => (res.ok ? res.json() : { isAdmin: false }))
+      .then((data) => {
+        if (!active) return;
+        const allowed = Boolean(data?.isAdmin);
+        setIsAdmin(allowed);
+        if (!allowed) {
+          setActiveTab((prev) => (prev === 'admin-ops' ? 'dashboard' : prev));
+        }
+      })
+      .catch(() => {
+        if (active) setIsAdmin(false);
+      });
+
+    return () => {
+      active = false;
+    };
+  }, [authUser?.userId, authUser?.uid, authUser?.email]);
 
   // Check on mount if existing unmigrated data exists and needs account protection
   useEffect(() => {
@@ -154,6 +190,7 @@ export default function App() {
   useEffect(() => {
     let isMounted = true;
     setIsCheckingSession(true);
+    setEntitlementState('loading');
 
     checkCurrentAuth()
       .then(async (authResult) => {
@@ -201,6 +238,7 @@ export default function App() {
                 ? authResult.subscription
                 : (serverState.profile?.subscription || authResult.subscription || null);
               let effectiveVerified = authServerVerified;
+              let effectiveUnavailable = Boolean(authResult.verificationUnavailable);
 
               // If session check didn't carry an active subscription or was unavailable, verify directly against /api/subscription/account-status
               if (!isEntitlementActive(effectiveSub)) {
@@ -208,8 +246,10 @@ export default function App() {
                 if (detailed.verified && !detailed.unavailable) {
                   effectiveSub = detailed.subscription;
                   effectiveVerified = true;
+                  effectiveUnavailable = false;
                 } else if (detailed.unavailable) {
                   effectiveVerified = false;
+                  effectiveUnavailable = true;
                 }
               }
 
@@ -229,6 +269,14 @@ export default function App() {
               merged.profile.email = authResult.user.email || merged.profile.email;
               setDbState(merged);
               saveClientState(merged);
+              setEntitlementState(
+                deriveEntitlementState({
+                  isChecking: false,
+                  subscription: merged.profile.subscription,
+                  serverVerified: effectiveVerified,
+                  verificationUnavailable: effectiveUnavailable,
+                })
+              );
             } else {
               // Transient backend state fetch issue: fallback safely preserving user-scoped verified entitlement
               const fallbackBase = loadClientState() || getInitialClientState();
@@ -239,6 +287,14 @@ export default function App() {
                 { serverVerified: false, expectedUserId: authUid }
               );
               setDbState(fallbackBase);
+              setEntitlementState(
+                deriveEntitlementState({
+                  isChecking: false,
+                  subscription: fallbackBase.profile.subscription,
+                  serverVerified: false,
+                  verificationUnavailable: true,
+                })
+              );
             }
           } catch (fetchErr) {
             console.warn('[Auth] Server state fetch warning:', fetchErr);
@@ -250,11 +306,20 @@ export default function App() {
               { serverVerified: false, expectedUserId: authUid }
             );
             setDbState(fallbackBase);
+            setEntitlementState(
+              deriveEntitlementState({
+                isChecking: false,
+                subscription: fallbackBase.profile.subscription,
+                serverVerified: false,
+                verificationUnavailable: true,
+              })
+            );
           }
         } else {
           setAuthUser(null);
           clearLocalAuthUser();
           clearStoredEntitlement();
+          setEntitlementState('verified_free');
         }
       })
       .catch((err) => {
@@ -271,10 +336,19 @@ export default function App() {
               { serverVerified: false, expectedUserId: cachedUid }
             );
             setDbState(localCached);
+            setEntitlementState(
+              deriveEntitlementState({
+                isChecking: false,
+                subscription: localCached.profile.subscription,
+                serverVerified: false,
+                verificationUnavailable: true,
+              })
+            );
           } else {
             setAuthUser(null);
             clearLocalAuthUser();
             clearStoredEntitlement();
+            setEntitlementState('verified_free');
           }
         }
       })
@@ -363,6 +437,7 @@ export default function App() {
     const authUid = user.userId || user.uid;
     // Keep loading gate active while workspace & authoritative subscription load (prevents Free Plan flash)
     setIsCheckingSession(true);
+    setEntitlementState('loading');
 
     try {
       // Inspect current local workspace before clearing/associating
@@ -423,6 +498,7 @@ export default function App() {
           }
 
           let verifiedForSave = true;
+          let isUnavailable = false;
           if (isEntitlementActive(reconciledIncomingSub)) {
             finalState.profile.subscription = reconciledIncomingSub;
           } else if (isEntitlementActive(serverData.profile?.subscription)) {
@@ -434,6 +510,7 @@ export default function App() {
           } else {
             const detailed = await fetchAccountEntitlementDetailed(authUid, user.email || undefined);
             verifiedForSave = Boolean(detailed.verified && !detailed.unavailable);
+            isUnavailable = Boolean(detailed.unavailable);
             finalState.profile.subscription = reconcileSubscription(
               detailed.subscription || serverData.profile?.subscription,
               getStoredEntitlement(authUid),
@@ -453,6 +530,14 @@ export default function App() {
           setDbState(finalState);
           saveClientState(finalState);
           setAuthUser(user);
+          setEntitlementState(
+            deriveEntitlementState({
+              isChecking: false,
+              subscription: finalState.profile.subscription,
+              serverVerified: verifiedForSave,
+              verificationUnavailable: isUnavailable,
+            })
+          );
           return;
         }
       } catch (err) {
@@ -477,6 +562,14 @@ export default function App() {
       setDbState(next);
       saveClientState(next);
       setAuthUser(user);
+      setEntitlementState(
+        deriveEntitlementState({
+          isChecking: false,
+          subscription: next.profile.subscription,
+          serverVerified: false,
+          verificationUnavailable: true,
+        })
+      );
     } finally {
       setIsCheckingSession(false);
     }
@@ -1369,6 +1462,9 @@ export default function App() {
       persistState(nextState);
       return nextState;
     });
+    if (isEntitlementActive(updatedSubscription)) {
+      setEntitlementState('verified_premium');
+    }
   };
 
   // Global search filtering mechanism
@@ -1453,10 +1549,12 @@ export default function App() {
         setActiveTab={setActiveTab} 
         profile={profile} 
         isPremium={isPremium}
+        entitlementState={isCheckingSession ? 'loading' : entitlementState}
         onUpgradeClick={() => setIsUpgradeOpen(true)} 
         isOpen={isMobileMenuOpen}
         onClose={() => setIsMobileMenuOpen(false)}
         authUser={authUser}
+        isAdmin={isAdmin}
         onSignIn={() => setIsEmailAuthOpen(true)}
         onSignOut={handleSignOut}
       />
@@ -1774,6 +1872,10 @@ export default function App() {
             <PrivacyPolicyView onBackToHome={handleNavigateToHome} />
           )}
 
+          {activeTab === 'admin-ops' && isAdmin && (
+            <AdminOperationsView />
+          )}
+
           {/* Application Footer */}
           <footer className="mt-12 pt-6 border-t border-[#E1E3E1] flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-[#49454F] font-medium px-2 pb-6" id="app-footer">
             <div className="flex items-center gap-2">
@@ -1825,6 +1927,7 @@ export default function App() {
         onAuthSuccess={handleAuthSuccess}
         onSignOut={handleSignOut}
         isPremium={isPremium}
+        entitlementState={isCheckingSession ? 'loading' : entitlementState}
         subscription={profile?.subscription}
         profile={profile}
       />

@@ -1,5 +1,15 @@
-import type { CanonicalSubscriptionStatus } from './subscriptionStore.js';
-import type { FetchLike } from './paypalService.js';
+import crypto from 'crypto';
+import {
+  saveVerifiedEntitlement,
+  updateSubscriptionByPaymentReference,
+  type CanonicalSubscriptionRecord,
+  type CanonicalSubscriptionStatus,
+} from './subscriptionStore.js';
+import {
+  getActivePlatformAdapter,
+  type PersistentPlatformAdapter,
+} from './firestorePersistence.js';
+import type { FetchLike, WebhookProcessingResult } from './paypalService.js';
 
 export interface RazorpayCredentials {
   keyId?: string;
@@ -627,4 +637,404 @@ export async function searchRazorpayPaymentByEmail(
       message: `Razorpay search temporarily unavailable: ${(err as Error)?.message || 'network error'}`,
     };
   }
+}
+
+/**
+ * Verifies an incoming Razorpay Webhook signature (`x-razorpay-signature`) using timing-safe HMAC-SHA256
+ * over the exact raw request body string and `RAZORPAY_WEBHOOK_SECRET`.
+ */
+export function verifyRazorpayWebhookSignature(
+  rawBody: string | Buffer,
+  signatureHeader: string | string[] | undefined,
+  webhookSecret?: string
+): { verified: boolean; code?: string; message?: string } {
+  const secret = (webhookSecret || '').trim();
+  if (!secret) {
+    return {
+      verified: false,
+      code: 'WEBHOOK_NOT_CONFIGURED',
+      message: 'RAZORPAY_WEBHOOK_SECRET is not configured on the server.',
+    };
+  }
+
+  const sig = Array.isArray(signatureHeader)
+    ? (signatureHeader[0] || '').trim()
+    : typeof signatureHeader === 'string'
+      ? signatureHeader.trim()
+      : '';
+  if (!sig) {
+    return {
+      verified: false,
+      code: 'MISSING_SIGNATURE_HEADER',
+      message: 'Missing x-razorpay-signature header.',
+    };
+  }
+
+  const expected = crypto.createHmac('sha256', secret).update(rawBody).digest('hex');
+  const sigBuf = Buffer.from(sig, 'utf8');
+  const expBuf = Buffer.from(expected, 'utf8');
+  if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
+    return {
+      verified: false,
+      code: 'INVALID_WEBHOOK_SIGNATURE',
+      message: 'Invalid Razorpay webhook signature.',
+    };
+  }
+  return { verified: true };
+}
+
+/**
+ * Idempotent, out-of-order-safe Razorpay webhook processor supporting India INR plans
+ * (`₹99` Monthly / `₹999` Yearly) and recurring subscription lifecycle events.
+ */
+export async function processRazorpayWebhookEvent(
+  event: Record<string, any>,
+  options: {
+    eventIdHeader?: string;
+    platformAdapter?: PersistentPlatformAdapter;
+    nowMs?: number;
+  } = {}
+): Promise<WebhookProcessingResult> {
+  const platform = options.platformAdapter || getActivePlatformAdapter();
+  const nowMs = options.nowMs ?? Date.now();
+  const eventType = String(event?.event || '').toLowerCase().trim();
+  const createdSec = Number(event?.created_at || 0);
+  const eventTimeMs = Number.isFinite(createdSec) && createdSec > 0 ? createdSec * 1000 : nowMs;
+  const eventTimeIso = new Date(eventTimeMs).toISOString();
+
+  const paymentEntity = event?.payload?.payment?.entity || null;
+  const refundEntity = event?.payload?.refund?.entity || null;
+  const subEntity = event?.payload?.subscription?.entity || null;
+
+  const resourceId = String(
+    subEntity?.id || paymentEntity?.id || refundEntity?.payment_id || refundEntity?.id || ''
+  ).trim();
+
+  const eventId =
+    (options.eventIdHeader || '').trim() ||
+    String(event?.id || '').trim() ||
+    `${eventType}_${resourceId}_${createdSec || nowMs}`;
+  const eventKey = `razorpay_${eventId}`;
+
+  // 1. Idempotency check
+  if (platform.isConfigured) {
+    const existing = await platform.getWebhookEvent(eventKey);
+    if (existing) {
+      return {
+        ok: true,
+        duplicate: true,
+        updated: false,
+        eventId,
+        eventType,
+        outcome: `Duplicate Razorpay webhook ${eventId} ignored idempotently.`,
+      };
+    }
+  }
+
+  // 2. Out-of-order stale event guard
+  if (platform.isConfigured && resourceId) {
+    const latestMs = await platform.getLatestWebhookTimeForResource('razorpay', resourceId);
+    if (latestMs !== null && eventTimeMs < latestMs) {
+      await platform.saveWebhookEvent({
+        eventKey,
+        provider: 'razorpay',
+        eventId,
+        eventType,
+        resourceId,
+        eventTimeIso,
+        eventTimeMs,
+        processedAt: new Date(nowMs).toISOString(),
+        status: 'ignored_stale',
+        outcome: 'Ignored stale out-of-order Razorpay webhook event.',
+      });
+      return {
+        ok: true,
+        ignoredStale: true,
+        updated: false,
+        eventId,
+        eventType,
+        outcome: 'Ignored stale out-of-order Razorpay webhook event.',
+      };
+    }
+  }
+
+  const candidateIds = Array.from(
+    new Set(
+      [
+        subEntity?.id,
+        paymentEntity?.id,
+        paymentEntity?.order_id,
+        refundEntity?.payment_id,
+      ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+    )
+  );
+
+  let updated = false;
+  let updatedRecord: CanonicalSubscriptionRecord | undefined;
+  let outcome = `Razorpay event ${eventType} acknowledged.`;
+
+  const applyByReference = async (
+    updater: (existing: CanonicalSubscriptionRecord | null, lock: any) => CanonicalSubscriptionRecord
+  ) => {
+    for (const refId of candidateIds) {
+      const res = await updateSubscriptionByPaymentReference(refId, updater, nowMs);
+      if (res.updated && res.record) {
+        updated = true;
+        updatedRecord = res.record;
+        return true;
+      }
+    }
+    return false;
+  };
+
+  if (eventType === 'refund.created' || eventType === 'refund.processed') {
+    await applyByReference((existing, lock) => ({
+      ...(existing || {}),
+      userId: lock.userId,
+      userEmail: existing?.userEmail || lock.userEmail || null,
+      transactionId: existing?.transactionId || lock.transactionId,
+      orderId: existing?.orderId || lock.orderId || null,
+      captureId: existing?.captureId || lock.captureId || refundEntity?.payment_id || null,
+      razorpaySubscriptionId: existing?.razorpaySubscriptionId || lock.razorpaySubscriptionId || null,
+      paymentGateway: 'razorpay',
+      billingType: existing?.billingType || (existing?.razorpaySubscriptionId ? 'recurring' : 'one_time'),
+      plan: existing?.plan || lock.plan,
+      grossAmount: existing?.grossAmount ?? lock.grossAmount ?? null,
+      currency: existing?.currency || lock.currency || 'INR',
+      paymentStatus: 'REFUNDED',
+      subscriptionStatus: 'refunded',
+      purchaseDate: existing?.purchaseDate || lock.purchaseDate,
+      expiryDate: existing?.expiryDate || lock.expiryDate,
+      cancelledAt: new Date(nowMs).toISOString(),
+      billingCountry: existing?.billingCountry || 'IN',
+      verifiedAt: new Date(nowMs).toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
+      source: `razorpay_webhook:${eventType}`,
+    }));
+    outcome = updated ? `Revoked entitlement for Razorpay ${eventType}` : `Unlinked Razorpay ${eventType}`;
+  } else if (eventType === 'payment.failed') {
+    await applyByReference((existing, lock) => ({
+      ...(existing || {}),
+      userId: lock.userId,
+      userEmail: existing?.userEmail || lock.userEmail || null,
+      transactionId: existing?.transactionId || lock.transactionId,
+      orderId: existing?.orderId || lock.orderId || paymentEntity?.order_id || null,
+      paymentGateway: 'razorpay',
+      billingType: existing?.billingType || 'one_time',
+      plan: existing?.plan || lock.plan,
+      grossAmount: existing?.grossAmount ?? lock.grossAmount ?? null,
+      currency: existing?.currency || lock.currency || 'INR',
+      paymentStatus: 'DECLINED',
+      subscriptionStatus: 'suspended',
+      purchaseDate: existing?.purchaseDate || lock.purchaseDate,
+      expiryDate: existing?.expiryDate || lock.expiryDate,
+      billingCountry: existing?.billingCountry || 'IN',
+      verifiedAt: new Date(nowMs).toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
+      source: 'razorpay_webhook:payment.failed',
+    }));
+    outcome = updated ? 'Recorded Razorpay payment failure.' : 'Unlinked payment.failed event.';
+  } else if (eventType === 'payment.captured' && paymentEntity) {
+    const classified = classifyRazorpayPlan({
+      amountPaise: Number(paymentEntity.amount || 0),
+      currency: paymentEntity.currency || 'INR',
+    });
+    const customUserId =
+      typeof paymentEntity?.notes?.userId === 'string' ? paymentEntity.notes.userId.trim() : '';
+    const userEmail =
+      typeof paymentEntity?.notes?.userEmail === 'string'
+        ? paymentEntity.notes.userEmail.trim().toLowerCase()
+        : typeof paymentEntity?.email === 'string'
+          ? paymentEntity.email.trim().toLowerCase()
+          : null;
+    const purchaseDate =
+      Number(paymentEntity.created_at) > 0
+        ? new Date(Number(paymentEntity.created_at) * 1000).toISOString()
+        : eventTimeIso;
+
+    const didUpdate = await applyByReference((existing, lock) => {
+      const plan = classified.plan || (existing?.plan === 'yearly' ? 'yearly' : existing?.plan === 'monthly' ? 'monthly' : lock.plan === 'yearly' ? 'yearly' : 'monthly');
+      return {
+        ...(existing || {}),
+        userId: lock.userId,
+        userEmail: existing?.userEmail || userEmail || lock.userEmail || null,
+        payerEmail: userEmail || existing?.payerEmail || null,
+        transactionId: String(paymentEntity.id || existing?.transactionId || lock.transactionId),
+        orderId: paymentEntity.order_id || existing?.orderId || lock.orderId || null,
+        captureId: String(paymentEntity.id || existing?.captureId || ''),
+        paymentGateway: 'razorpay',
+        billingType: existing?.billingType || 'one_time',
+        plan,
+        grossAmount: classified.amountInr > 0 ? classified.amountInr : existing?.grossAmount ?? lock.grossAmount ?? null,
+        currency: 'INR',
+        paymentStatus: 'CAPTURED',
+        subscriptionStatus: 'active',
+        purchaseDate: existing?.purchaseDate || purchaseDate,
+        expiryDate: existing?.expiryDate || addRazorpayPlanDuration(purchaseDate, plan),
+        billingCountry: 'IN',
+        verifiedAt: new Date(nowMs).toISOString(),
+        updatedAt: new Date(nowMs).toISOString(),
+        source: 'razorpay_webhook:payment.captured',
+      };
+    });
+
+    if (!didUpdate && customUserId && classified.plan && paymentEntity.id) {
+      const saved = await saveVerifiedEntitlement(
+        {
+          userId: customUserId,
+          userEmail,
+          payerEmail: userEmail,
+          transactionId: String(paymentEntity.id),
+          orderId: paymentEntity.order_id || null,
+          captureId: String(paymentEntity.id),
+          paymentGateway: 'razorpay',
+          billingType: 'one_time',
+          plan: classified.plan,
+          grossAmount: classified.amountInr,
+          currency: 'INR',
+          paymentStatus: 'CAPTURED',
+          subscriptionStatus: 'active',
+          purchaseDate,
+          startDate: purchaseDate,
+          expiryDate: addRazorpayPlanDuration(purchaseDate, classified.plan),
+          billingCountry: 'IN',
+          verifiedAt: new Date(nowMs).toISOString(),
+          updatedAt: new Date(nowMs).toISOString(),
+          source: 'razorpay_webhook:payment.captured',
+        },
+        { allowStatusTransition: true, nowMs }
+      );
+      if (saved.ok && saved.record) {
+        updated = true;
+        updatedRecord = saved.record;
+      }
+    }
+    outcome = updated ? 'Activated/confirmed Razorpay captured payment.' : 'Unlinked payment.captured event.';
+  } else if (
+    (eventType === 'subscription.activated' ||
+      eventType === 'subscription.charged' ||
+      eventType === 'subscription.cancelled' ||
+      eventType === 'subscription.halted' ||
+      eventType === 'subscription.completed') &&
+    subEntity
+  ) {
+    const currentStartSec = Number(subEntity.current_start || subEntity.start_at || createdSec || 0);
+    const currentEndSec = Number(subEntity.current_end || subEntity.end_at || 0);
+    const startIso = currentStartSec > 0 ? new Date(currentStartSec * 1000).toISOString() : eventTimeIso;
+    const durationDays =
+      currentStartSec > 0 && currentEndSec > currentStartSec ? (currentEndSec - currentStartSec) / 86400 : 0;
+    const planFromNotes = String(subEntity.notes?.planType || subEntity.notes?.plan || '').toLowerCase();
+    const plan: 'monthly' | 'yearly' =
+      planFromNotes === 'monthly' || (durationDays > 0 && durationDays <= 45) ? 'monthly' : 'yearly';
+    const expiryIso =
+      currentEndSec > 0 ? new Date(currentEndSec * 1000).toISOString() : addRazorpayPlanDuration(startIso, plan);
+    const customUserId =
+      typeof subEntity?.notes?.userId === 'string' ? subEntity.notes.userId.trim() : '';
+    const userEmail =
+      typeof subEntity?.notes?.userEmail === 'string'
+        ? subEntity.notes.userEmail.trim().toLowerCase()
+        : null;
+
+    const mappedStatus: CanonicalSubscriptionStatus =
+      eventType === 'subscription.cancelled'
+        ? 'cancelled'
+        : eventType === 'subscription.halted'
+          ? 'suspended'
+          : eventType === 'subscription.completed'
+            ? new Date(expiryIso).getTime() > nowMs
+              ? 'cancelled'
+              : 'expired'
+            : 'active';
+
+    const didUpdate = await applyByReference((existing, lock) => ({
+      ...(existing || {}),
+      userId: lock.userId,
+      userEmail: existing?.userEmail || userEmail || lock.userEmail || null,
+      transactionId: existing?.transactionId || lock.transactionId || String(subEntity.id),
+      razorpaySubscriptionId: String(subEntity.id),
+      subscriptionId: String(subEntity.id),
+      billingPlanId: typeof subEntity.plan_id === 'string' ? subEntity.plan_id : existing?.billingPlanId || null,
+      paymentGateway: 'razorpay',
+      billingType: 'recurring',
+      plan,
+      grossAmount: plan === 'monthly' ? MONTHLY_PRICE_INR : YEARLY_PRICE_INR,
+      currency: 'INR',
+      paymentStatus: mappedStatus.toUpperCase(),
+      subscriptionStatus: mappedStatus,
+      purchaseDate: existing?.purchaseDate || startIso,
+      expiryDate:
+        mappedStatus === 'cancelled' || mappedStatus === 'suspended'
+          ? existing?.expiryDate || expiryIso
+          : expiryIso,
+      nextBillingDate:
+        mappedStatus === 'active' && Number(subEntity.charge_at) > 0
+          ? new Date(Number(subEntity.charge_at) * 1000).toISOString()
+          : null,
+      cancelledAt: mappedStatus === 'cancelled' ? new Date(nowMs).toISOString() : existing?.cancelledAt || null,
+      billingCountry: 'IN',
+      verifiedAt: new Date(nowMs).toISOString(),
+      updatedAt: new Date(nowMs).toISOString(),
+      source: `razorpay_webhook:${eventType}`,
+    }));
+
+    if (!didUpdate && customUserId && (eventType === 'subscription.activated' || eventType === 'subscription.charged')) {
+      const saved = await saveVerifiedEntitlement(
+        {
+          userId: customUserId,
+          userEmail,
+          transactionId: String(subEntity.id),
+          razorpaySubscriptionId: String(subEntity.id),
+          subscriptionId: String(subEntity.id),
+          billingPlanId: typeof subEntity.plan_id === 'string' ? subEntity.plan_id : null,
+          paymentGateway: 'razorpay',
+          billingType: 'recurring',
+          plan,
+          grossAmount: plan === 'monthly' ? MONTHLY_PRICE_INR : YEARLY_PRICE_INR,
+          currency: 'INR',
+          paymentStatus: 'ACTIVE',
+          subscriptionStatus: 'active',
+          purchaseDate: startIso,
+          startDate: startIso,
+          expiryDate: expiryIso,
+          nextBillingDate:
+            Number(subEntity.charge_at) > 0 ? new Date(Number(subEntity.charge_at) * 1000).toISOString() : expiryIso,
+          billingCountry: 'IN',
+          verifiedAt: new Date(nowMs).toISOString(),
+          updatedAt: new Date(nowMs).toISOString(),
+          source: `razorpay_webhook:${eventType}`,
+        },
+        { allowStatusTransition: true, nowMs }
+      );
+      if (saved.ok && saved.record) {
+        updated = true;
+        updatedRecord = saved.record;
+      }
+    }
+    outcome = updated ? `Processed Razorpay ${eventType}` : `Unlinked Razorpay ${eventType}`;
+  }
+
+  if (platform.isConfigured) {
+    await platform.saveWebhookEvent({
+      eventKey,
+      provider: 'razorpay',
+      eventId,
+      eventType,
+      resourceId: resourceId || null,
+      eventTimeIso,
+      eventTimeMs,
+      processedAt: new Date(nowMs).toISOString(),
+      status: updated ? 'processed' : 'ignored_unlinked',
+      outcome,
+    });
+  }
+
+  return {
+    ok: true,
+    duplicate: false,
+    updated,
+    eventId,
+    eventType,
+    outcome,
+    record: updatedRecord,
+  };
 }

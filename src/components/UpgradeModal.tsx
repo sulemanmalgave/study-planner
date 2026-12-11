@@ -29,7 +29,7 @@ import {
 } from '../lib/paymentConfig';
 import { modalBackdropVariants, modalPanelVariants } from '../lib/animations';
 import { AuthUserProfile, getAuthHeaders } from '../lib/emailAuth';
-import { getStoredEntitlement, isEntitlementActive, saveStoredEntitlement, isRealUserId } from '../lib/entitlement';
+import { getStoredEntitlement, isEntitlementActive, saveStoredEntitlement, isRealUserId, EntitlementResolutionState } from '../lib/entitlement';
 import EmailAuthCard from './EmailAuthCard';
 import { useTranslation, formatFrDate } from '../lib/i18n';
 
@@ -44,6 +44,7 @@ interface UpgradeModalProps {
   onAuthSuccess?: (user: AuthUserProfile, hasActiveSubscription?: boolean, subscription?: any) => void;
   onSignOut?: () => void;
   isPremium?: boolean;
+  entitlementState?: EntitlementResolutionState;
   subscription?: Subscription | null;
   profile?: UserProfile | null;
 }
@@ -118,6 +119,7 @@ export default function UpgradeModal({
   onAuthSuccess,
   onSignOut,
   isPremium,
+  entitlementState,
   subscription,
   profile,
 }: UpgradeModalProps) {

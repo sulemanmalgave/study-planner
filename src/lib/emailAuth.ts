@@ -96,6 +96,7 @@ export function getOrCreateAnonymousDeviceId(): string {
 export function getAuthHeaders(): Record<string, string> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
+    'X-Requested-With': 'StudyPlanner',
   };
   try {
     const token = localStorage.getItem(AUTH_SESSION_STORAGE_KEY);

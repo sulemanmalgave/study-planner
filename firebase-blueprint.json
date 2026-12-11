@@ -2,7 +2,7 @@
   "entities": {
     "UserWorkspace": {
       "title": "User Workspace Data",
-      "description": "Complete student workspace containing courses, timetable, assignments, exams, notes, and study sessions",
+      "description": "Student workspace containing profile, courses, timetable, assignments, exams, notes, study sessions, audio lectures, and study materials.",
       "type": "object",
       "properties": {
         "profile": { "type": "object" },
@@ -13,13 +13,14 @@
         "notes": { "type": "array" },
         "studySessions": { "type": "array" },
         "audioLectures": { "type": "array" },
-        "studyMaterials": { "type": "array" }
+        "studyMaterials": { "type": "array" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["profile", "courses", "timetable", "assignments", "exams", "notes", "studySessions"]
     },
     "StudyMaterial": {
       "title": "Study Material Document",
-      "description": "Student uploaded study materials (PDF, DOC, DOCX) metadata",
+      "description": "Metadata for uploaded student study materials (PDF, DOC, DOCX).",
       "type": "object",
       "properties": {
         "id": { "type": "string" },
@@ -33,21 +34,237 @@
         "mimeType": { "type": "string" },
         "fileSize": { "type": "number" },
         "storagePath": { "type": "string" },
-        "uploadedAt": { "type": "string" },
-        "createdAt": { "type": "string" },
-        "updatedAt": { "type": "string" }
+        "uploadedAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "subjectName", "name", "originalFileName", "fileType", "mimeType", "fileSize", "storagePath", "uploadedAt"]
+    },
+    "UserAccount": {
+      "title": "User Account",
+      "description": "Server-managed permanent Study Planner user identity and hashed authentication record.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "name": { "type": "string" },
+        "username": { "type": "string" },
+        "email": { "type": "string", "format": "email" },
+        "emailLower": { "type": "string" },
+        "emailVerified": { "type": "boolean" },
+        "passwordHash": { "type": "string" },
+        "role": { "type": "string", "enum": ["user", "admin"] },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "email", "createdAt"]
+    },
+    "AuthSession": {
+      "title": "Authentication Session",
+      "description": "Server-managed hashed session token bound to a Study Planner user account.",
+      "type": "object",
+      "properties": {
+        "tokenHash": { "type": "string" },
+        "userId": { "type": "string" },
+        "email": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "revoked": { "type": "boolean" }
+      },
+      "required": ["tokenHash", "userId", "createdAt", "expiresAt"]
+    },
+    "SubscriptionRecord": {
+      "title": "Authoritative Subscription Entitlement",
+      "description": "Server-authoritative Premium entitlement record linked to verified PayPal or Razorpay billing records.",
+      "type": "object",
+      "properties": {
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "payerEmail": { "type": "string" },
+        "provider": { "type": "string", "enum": ["paypal", "razorpay", "free"] },
+        "plan": { "type": "string", "enum": ["free", "monthly", "yearly"] },
+        "status": { "type": "string", "enum": ["free", "active", "cancelled", "expired", "refunded", "reversed", "suspended", "pending"] },
+        "providerSubscriptionId": { "type": "string" },
+        "providerOrderId": { "type": "string" },
+        "providerPaymentId": { "type": "string" },
+        "providerCustomerId": { "type": "string" },
+        "billingStart": { "type": "string", "format": "date-time" },
+        "currentPeriodEnd": { "type": "string", "format": "date-time" },
+        "paidThroughDate": { "type": "string", "format": "date-time" },
+        "lastVerifiedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["userId", "provider", "plan", "status", "updatedAt"]
+    },
+    "PaymentTransactionLock": {
+      "title": "Payment Transaction Ownership Lock",
+      "description": "Idempotent one-to-one ownership lock tying a PayPal or Razorpay transaction/subscription ID to a single Study Planner account.",
+      "type": "object",
+      "properties": {
+        "transactionId": { "type": "string" },
+        "provider": { "type": "string", "enum": ["paypal", "razorpay"] },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "payerEmail": { "type": "string" },
+        "plan": { "type": "string", "enum": ["monthly", "yearly"] },
+        "status": { "type": "string" },
+        "grossAmount": { "type": "string" },
+        "currency": { "type": "string" },
+        "claimedAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["transactionId", "provider", "userId", "claimedAt"]
+    },
+    "WebhookEvent": {
+      "title": "Payment Provider Webhook Event",
+      "description": "Idempotent audit log of PayPal and Razorpay webhook deliveries and cryptographic signature verification outcomes.",
+      "type": "object",
+      "properties": {
+        "eventKey": { "type": "string" },
+        "provider": { "type": "string", "enum": ["paypal", "razorpay"] },
+        "eventType": { "type": "string" },
+        "resourceId": { "type": "string" },
+        "status": { "type": "string", "enum": ["processed", "ignored", "failed"] },
+        "signatureValid": { "type": "boolean" },
+        "processedAt": { "type": "string", "format": "date-time" },
+        "outcome": { "type": "string" }
+      },
+      "required": ["eventKey", "provider", "eventType", "status", "processedAt"]
+    },
+    "PendingOrder": {
+      "title": "Pending Checkout Order",
+      "description": "Short-lived checkout order binding created before redirecting a customer to PayPal or Razorpay.",
+      "type": "object",
+      "properties": {
+        "orderId": { "type": "string" },
+        "provider": { "type": "string", "enum": ["paypal", "razorpay"] },
+        "plan": { "type": "string", "enum": ["monthly", "yearly"] },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["orderId", "provider", "plan", "userId", "createdAt"]
+    },
+    "MigrationRecord": {
+      "title": "Workspace Migration Record",
+      "description": "Idempotent record of anonymous-to-registered Study Planner account migration.",
+      "type": "object",
+      "properties": {
+        "migrationId": { "type": "string" },
+        "sourceId": { "type": "string" },
+        "targetUserId": { "type": "string" },
+        "migratedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["migrationId", "targetUserId", "migratedAt"]
+    },
+    "SupportRequest": {
+      "title": "Subscription Verification Support Request",
+      "description": "Customer-submitted receipt verification ticket when self-service restore cannot automatically match a receipt.",
+      "type": "object",
+      "properties": {
+        "ticketId": { "type": "string" },
+        "referenceCode": { "type": "string" },
+        "userId": { "type": "string" },
+        "userEmail": { "type": "string" },
+        "provider": { "type": "string", "enum": ["auto", "paypal", "razorpay"] },
+        "transactionId": { "type": "string" },
+        "note": { "type": "string" },
+        "restoreErrorCode": { "type": "string" },
+        "status": { "type": "string", "enum": ["open", "in_review", "resolved", "declined"] },
+        "resolutionNote": { "type": "string" },
+        "resolvedBy": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ticketId", "referenceCode", "userId", "provider", "transactionId", "status", "createdAt", "updatedAt"]
+    },
+    "ReconciliationRun": {
+      "title": "Automated Reconciliation Run Summary",
+      "description": "Audit summary of each scheduled cron or manual batch sync against PayPal and Razorpay.",
+      "type": "object",
+      "properties": {
+        "runId": { "type": "string" },
+        "trigger": { "type": "string", "enum": ["cron", "manual"] },
+        "actorEmail": { "type": "string" },
+        "startedAt": { "type": "string", "format": "date-time" },
+        "completedAt": { "type": "string", "format": "date-time" },
+        "checkedCount": { "type": "number" },
+        "updatedCount": { "type": "number" },
+        "preservedOnOutageCount": { "type": "number" },
+        "mismatchesFound": { "type": "number" },
+        "providerErrorsCount": { "type": "number" }
+      },
+      "required": ["runId", "trigger", "actorEmail", "startedAt", "completedAt", "checkedCount"]
+    },
+    "AdminAuditLog": {
+      "title": "Immutable Admin Operations Audit Log",
+      "description": "Append-only log of admin inspection, repair, batch sync, ticket resolution, and backup export actions.",
+      "type": "object",
+      "properties": {
+        "auditId": { "type": "string" },
+        "actorUserId": { "type": "string" },
+        "actorEmail": { "type": "string" },
+        "action": {
+          "type": "string",
+          "enum": ["inspect", "repair", "reconcile", "batch_reconcile", "support_ticket_update", "backup_export"]
+        },
+        "provider": { "type": "string" },
+        "transactionId": { "type": "string" },
+        "targetUserId": { "type": "string" },
+        "reason": { "type": "string" },
+        "outcome": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["auditId", "actorUserId", "actorEmail", "action", "reason", "outcome", "createdAt"]
     }
   },
   "firestore": {
     "/workspaces/{userId}": {
       "schema": "UserWorkspace",
-      "description": "User specific workspace database document"
+      "description": "Owner-accessible student study workspace document."
     },
     "/workspaces/{userId}/studyMaterials/{materialId}": {
       "schema": "StudyMaterial",
-      "description": "Individual study material files metadata for user"
+      "description": "Owner-accessible metadata for uploaded student study materials."
+    },
+    "/users/{userId}": {
+      "schema": "UserAccount",
+      "description": "Server-only permanent user accounts (client SDK read/write denied)."
+    },
+    "/sessions/{tokenHash}": {
+      "schema": "AuthSession",
+      "description": "Server-only hashed session tokens (client SDK read/write denied)."
+    },
+    "/subscriptions/{userId}": {
+      "schema": "SubscriptionRecord",
+      "description": "Server-only authoritative Premium subscription entitlements (client SDK read/write denied)."
+    },
+    "/payment_transactions/{transactionId}": {
+      "schema": "PaymentTransactionLock",
+      "description": "Server-only payment transaction ownership locks (client SDK read/write denied)."
+    },
+    "/webhookEvents/{eventKey}": {
+      "schema": "WebhookEvent",
+      "description": "Server-only PayPal and Razorpay webhook idempotency and signature audit log (client SDK read/write denied)."
+    },
+    "/pendingOrders/{orderId}": {
+      "schema": "PendingOrder",
+      "description": "Server-only checkout order bindings (client SDK read/write denied)."
+    },
+    "/migrationRecords/{migrationId}": {
+      "schema": "MigrationRecord",
+      "description": "Server-only workspace migration audit records (client SDK read/write denied)."
+    },
+    "/supportRequests/{ticketId}": {
+      "schema": "SupportRequest",
+      "description": "Server-only customer receipt verification support queue (client SDK read/write denied)."
+    },
+    "/reconciliationRuns/{runId}": {
+      "schema": "ReconciliationRun",
+      "description": "Server-only daily and manual provider reconciliation run summaries (client SDK read/write denied)."
+    },
+    "/adminAuditLogs/{auditId}": {
+      "schema": "AdminAuditLog",
+      "description": "Server-only immutable admin operations audit trail (client SDK read/write denied)."
     }
   }
 }
