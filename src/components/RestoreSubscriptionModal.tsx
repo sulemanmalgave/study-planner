@@ -94,8 +94,11 @@ export default function RestoreSubscriptionModal({
 
       let accountStatusUnavailable = !res.ok;
       if (res.ok) {
-        const data = await res.json();
-        if (data?.verificationUnavailable) {
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        const data = (contentType.includes('application/json') || contentType.includes('+json'))
+          ? await res.json().catch(() => null)
+          : null;
+        if (!data || typeof data !== 'object' || data?.verificationUnavailable) {
           accountStatusUnavailable = true;
         } else if (data.hasActiveSubscription && data.subscription && isEntitlementActive(data.subscription)) {
           completeRestoration(
@@ -202,8 +205,11 @@ export default function RestoreSubscriptionModal({
       if (!res.ok) {
         serverUnavailable = true;
       } else {
-        const data = await res.json();
-        if (data.verificationUnavailable) {
+        const contentType = (res.headers.get('content-type') || '').toLowerCase();
+        const data = (contentType.includes('application/json') || contentType.includes('+json'))
+          ? await res.json().catch(() => null)
+          : null;
+        if (!data || typeof data !== 'object' || data.verificationUnavailable) {
           serverUnavailable = true;
         } else if (data.hasActiveSubscription && data.subscription && isEntitlementActive(data.subscription)) {
           completeRestoration(

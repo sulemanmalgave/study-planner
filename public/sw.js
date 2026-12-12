@@ -1,4 +1,4 @@
-const CACHE_NAME = 'study-planner-pwa-v2';
+const CACHE_NAME = 'study-planner-pwa-v3';
 const STATIC_ASSETS = [
   '/',
   '/index.html',
@@ -35,19 +35,32 @@ self.addEventListener('activate', (event) => {
 
 self.addEventListener('fetch', (event) => {
   const request = event.request;
-  const url = new URL(request.url);
-
-  // Never cache or intercept any backend API routes; let the application network/storage layer handle state
-  if (url.pathname.startsWith('/api/')) {
+  if (request.method !== 'GET') {
     return;
   }
 
-  // Handle HTML and static assets with Cache First / Network Fallback
+  const url = new URL(request.url);
+
+  // Never cache or intercept cross-origin requests (PayPal, Razorpay, Firebase Auth/Firestore)
+  // or same-origin backend API routes.
+  if (url.origin !== self.location.origin || url.pathname.startsWith('/api/')) {
+    return;
+  }
+
+  // Network-first for HTML navigation so live updates reach Web & Microsoft Store PWA immediately
   if (request.mode === 'navigate') {
     event.respondWith(
-      fetch(request).catch(() => {
-        return caches.match('/index.html') || caches.match('/');
-      })
+      fetch(request)
+        .then((networkResponse) => {
+          if (networkResponse && networkResponse.ok) {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put('/index.html', copy)).catch(() => {});
+          }
+          return networkResponse;
+        })
+        .catch(() => {
+          return caches.match('/index.html').then((cached) => cached || caches.match('/'));
+        })
     );
     return;
   }
@@ -55,10 +68,11 @@ self.addEventListener('fetch', (event) => {
   event.respondWith(
     caches.match(request).then((cachedResponse) => {
       if (cachedResponse) {
-        // Fetch fresh in background
+        // Refresh cached static asset in background
         fetch(request).then((networkResponse) => {
-          if (networkResponse.ok) {
-            caches.open(CACHE_NAME).then((cache) => cache.put(request, networkResponse));
+          if (networkResponse && networkResponse.ok && networkResponse.type === 'basic') {
+            const copy = networkResponse.clone();
+            caches.open(CACHE_NAME).then((cache) => cache.put(request, copy)).catch(() => {});
           }
         }).catch(() => {});
         return cachedResponse;

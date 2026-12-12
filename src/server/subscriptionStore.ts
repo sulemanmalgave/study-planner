@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import type { Firestore } from 'firebase-admin/firestore';
 import type { Subscription } from '../types.js';
-import { getSharedAdminFirestore, getPlatformDatabaseId } from './firestorePersistence.js';
+import { getSharedAdminFirestore, getPlatformDatabaseId, stripUndefinedDeep } from './firestorePersistence.js';
 
 export type CanonicalSubscriptionStatus =
   | 'active'
@@ -262,13 +262,13 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
       await db
         .collection(SUBSCRIPTIONS_COLLECTION)
         .doc(sanitizeIdForDoc(record.userId))
-        .set(record, { merge: true });
+        .set(stripUndefinedDeep(record), { merge: true });
     },
     async saveTransactionLock(lock: PaymentTransactionLockRecord): Promise<void> {
       await db
         .collection(TRANSACTIONS_COLLECTION)
         .doc(sanitizeIdForDoc(lock.transactionId))
-        .set(lock, { merge: true });
+        .set(stripUndefinedDeep(lock), { merge: true });
     },
     async mergeWorkspaceSubscription(userId: string, clientSub: Subscription): Promise<void> {
       // Strictly non-destructive merge: ONLY updates profile.subscription without touching any study collections.
@@ -276,11 +276,11 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
         .collection(WORKSPACES_COLLECTION)
         .doc(sanitizeIdForDoc(userId))
         .set(
-          {
+          stripUndefinedDeep({
             profile: {
               subscription: clientSub,
             },
-          },
+          }),
           { merge: true }
         );
     },
@@ -338,9 +338,9 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
         const subRef = db.collection(SUBSCRIPTIONS_COLLECTION).doc(sanitizeIdForDoc(record.userId));
         const wsRef = db.collection(WORKSPACES_COLLECTION).doc(sanitizeIdForDoc(record.userId));
 
-        tx.set(primaryLockRef, lock, { merge: true });
-        tx.set(subRef, record, { merge: true });
-        tx.set(wsRef, { profile: { subscription: clientSub } }, { merge: true });
+        tx.set(primaryLockRef, stripUndefinedDeep(lock), { merge: true });
+        tx.set(subRef, stripUndefinedDeep(record), { merge: true });
+        tx.set(wsRef, stripUndefinedDeep({ profile: { subscription: clientSub } }), { merge: true });
         return { committed: true };
       });
     },

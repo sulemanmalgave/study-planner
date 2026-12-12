@@ -598,8 +598,17 @@ export async function fetchAccountEntitlementDetailed(
     if (!res.ok) {
       return { subscription: null, verified: false, unavailable: true };
     }
-    const data = await res.json();
-    if (data.verificationUnavailable) {
+    const contentType = (res.headers.get('content-type') || '').toLowerCase();
+    if (!contentType.includes('application/json') && !contentType.includes('+json')) {
+      return { subscription: null, verified: false, unavailable: true };
+    }
+    let data: any = null;
+    try {
+      data = await res.json();
+    } catch {
+      return { subscription: null, verified: false, unavailable: true };
+    }
+    if (!data || typeof data !== 'object' || data.verificationUnavailable) {
       return { subscription: null, verified: false, unavailable: true };
     }
     const reconciledSub = reconcileSubscription(

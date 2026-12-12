@@ -1,8 +1,8 @@
 import crypto from 'crypto';
 import fs from 'fs';
 import path from 'path';
-import { getApps, initializeApp, cert, applicationDefault, App as FirebaseAdminApp } from 'firebase-admin/app';
-import { getFirestore, Firestore } from 'firebase-admin/firestore';
+import { getApps, initializeApp, cert, applicationDefault, type App as FirebaseAdminApp } from 'firebase-admin/app';
+import { getFirestore, type Firestore } from 'firebase-admin/firestore';
 import { getAuth } from 'firebase-admin/auth';
 import type { DatabaseSchema } from '../types.js';
 
@@ -148,6 +148,7 @@ export interface PersistentPlatformAdapter {
   getUserById(userId: string): Promise<PersistentUserRecord | null>;
   findUserByEmail(email: string): Promise<PersistentUserRecord | null>;
   findUserByUsername(identifier: string): Promise<PersistentUserRecord | null>;
+  findUserByResetToken(tokenHash: string): Promise<PersistentUserRecord | null>;
   listUsers(): Promise<PersistentUserRecord[]>;
   saveUser(user: PersistentUserRecord): Promise<void>;
 
@@ -268,15 +269,29 @@ export function getPlatformStorageBucket(): string {
 }
 
 export function parseServiceAccountEnv(): Record<string, any> | null {
-  const raw = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
+  let raw = (process.env.FIREBASE_SERVICE_ACCOUNT || '').trim();
   if (!raw) return null;
+  // Strip accidental surrounding quotes from Vercel/shell environment paste
+  if (
+    (raw.startsWith('"') && raw.endsWith('"')) ||
+    (raw.startsWith("'") && raw.endsWith("'"))
+  ) {
+    raw = raw.slice(1, -1).trim();
+  }
+  const normalizeServiceAccount = (parsed: Record<string, any> | null): Record<string, any> | null => {
+    if (!parsed || typeof parsed !== 'object') return null;
+    if (typeof parsed.private_key === 'string') {
+      parsed.private_key = parsed.private_key.replace(/\\n/g, '\n');
+    }
+    return parsed;
+  };
   try {
     if (raw.startsWith('{')) {
-      return JSON.parse(raw);
+      return normalizeServiceAccount(JSON.parse(raw));
     }
     const decoded = Buffer.from(raw, 'base64').toString('utf-8').trim();
     if (decoded.startsWith('{')) {
-      return JSON.parse(decoded);
+      return normalizeServiceAccount(JSON.parse(decoded));
     }
   } catch (err) {
     console.error('[FirebasePlatform] Invalid FIREBASE_SERVICE_ACCOUNT format:', (err as Error)?.message);
@@ -373,7 +388,7 @@ export async function verifyFirebaseIdTokenWithAdmin(
   }
 }
 
-function stripUndefinedDeep<T>(value: T): T {
+export function stripUndefinedDeep<T>(value: T): T {
   if (value === null || value === undefined || typeof value !== 'object') {
     return value;
   }
@@ -404,6 +419,7 @@ function createFirestorePlatformAdapter(): PersistentPlatformAdapter {
       async getUserById() { return null; },
       async findUserByEmail() { return null; },
       async findUserByUsername() { return null; },
+      async findUserByResetToken() { return null; },
       async listUsers() { return []; },
       async saveUser() {},
       async getSessionByTokenHash() { return null; },
@@ -457,7 +473,8 @@ function createFirestorePlatformAdapter(): PersistentPlatformAdapter {
     },
 
     async findUserByUsername(identifier: string) {
-      const clean = identifier.trim().toLowerCase();
+      const rawTrimmed = identifier.trim();
+      const clean = rawTrimmed.toLowerCase();
       if (!clean) return null;
       const [byUsername, byEmail, byName] = await Promise.all([
         db.collection(USERS_COLLECTION).where('usernameLower', '==', clean).limit(1).get(),
@@ -467,7 +484,25 @@ function createFirestorePlatformAdapter(): PersistentPlatformAdapter {
       if (!byUsername.empty) return byUsername.docs[0].data() as PersistentUserRecord;
       if (!byEmail.empty) return byEmail.docs[0].data() as PersistentUserRecord;
       if (!byName.empty) return byName.docs[0].data() as PersistentUserRecord;
+
+      // Fallback for legacy Firestore user documents saved prior to *Lower index fields
+      const [legacyUsername, legacyEmail, legacyName] = await Promise.all([
+        db.collection(USERS_COLLECTION).where('username', '==', rawTrimmed).limit(1).get(),
+        db.collection(USERS_COLLECTION).where('email', '==', clean).limit(1).get(),
+        db.collection(USERS_COLLECTION).where('name', '==', rawTrimmed).limit(1).get(),
+      ]);
+      if (!legacyUsername.empty) return legacyUsername.docs[0].data() as PersistentUserRecord;
+      if (!legacyEmail.empty) return legacyEmail.docs[0].data() as PersistentUserRecord;
+      if (!legacyName.empty) return legacyName.docs[0].data() as PersistentUserRecord;
       return null;
+    },
+
+    async findUserByResetToken(tokenHash: string) {
+      const clean = tokenHash.trim();
+      if (!clean) return null;
+      const snap = await db.collection(USERS_COLLECTION).where('passwordResetToken', '==', clean).limit(1).get();
+      if (snap.empty) return null;
+      return snap.docs[0].data() as PersistentUserRecord;
     },
 
     async listUsers() {
@@ -766,6 +801,15 @@ export function createMemoryPlatformAdapter(
         ) {
           return { ...u };
         }
+      }
+      return null;
+    },
+    async findUserByResetToken(tokenHash: string) {
+      ensureAvailable();
+      const clean = tokenHash.trim();
+      if (!clean) return null;
+      for (const u of users.values()) {
+        if (u.passwordResetToken === clean) return { ...u };
       }
       return null;
     },

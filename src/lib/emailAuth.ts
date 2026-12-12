@@ -90,6 +90,94 @@ export function getOrCreateAnonymousDeviceId(): string {
   }
 }
 
+export const LOGIN_SERVICE_UNAVAILABLE_MESSAGE =
+  'Unable to connect to the login service. Please try again.';
+
+interface SafeJsonParseResult {
+  ok: boolean;
+  data: any;
+  nonJson: boolean;
+  status: number;
+  contentType: string;
+}
+
+/**
+ * Safely parses an authentication API HTTP response without throwing raw JSON.parse
+ * exceptions or leaking raw HTML/plain-text server errors to customers.
+ */
+export async function parseAuthJsonResponse(
+  res: Response,
+  endpoint: string
+): Promise<SafeJsonParseResult> {
+  const status = res.status;
+  const contentType = (res.headers?.get('content-type') || '').toLowerCase();
+  const declaresJson =
+    contentType.includes('application/json') || contentType.includes('+json');
+
+  let rawText = '';
+  try {
+    rawText = await res.text();
+  } catch (readErr) {
+    console.warn('[Auth Response Diagnostic]', {
+      endpoint,
+      status,
+      contentType: contentType || 'missing',
+      reason: 'body_read_failed',
+    });
+    return { ok: false, data: null, nonJson: true, status, contentType };
+  }
+
+  const trimmed = rawText.trim();
+  if (!trimmed) {
+    console.warn('[Auth Response Diagnostic]', {
+      endpoint,
+      status,
+      contentType: contentType || 'missing',
+      reason: 'empty_body',
+    });
+    return { ok: false, data: null, nonJson: true, status, contentType };
+  }
+
+  const looksLikeHtml =
+    trimmed.startsWith('<!') ||
+    trimmed.toLowerCase().startsWith('<html') ||
+    contentType.includes('text/html');
+
+  if (looksLikeHtml || (!declaresJson && !trimmed.startsWith('{') && !trimmed.startsWith('['))) {
+    console.warn('[Auth Response Diagnostic]', {
+      endpoint,
+      status,
+      contentType: contentType || 'missing',
+      bodyLength: rawText.length,
+      reason: looksLikeHtml ? 'html_response' : 'non_json_response',
+    });
+    return { ok: false, data: null, nonJson: true, status, contentType };
+  }
+
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (!parsed || typeof parsed !== 'object') {
+      console.warn('[Auth Response Diagnostic]', {
+        endpoint,
+        status,
+        contentType: contentType || 'missing',
+        reason: 'unexpected_json_shape',
+      });
+      return { ok: false, data: null, nonJson: true, status, contentType };
+    }
+    return { ok: true, data: parsed, nonJson: false, status, contentType };
+  } catch {
+    console.warn('[Auth Response Diagnostic]', {
+      endpoint,
+      status,
+      contentType: contentType || 'missing',
+      bodyLength: rawText.length,
+      reason: 'malformed_json',
+    });
+    return { ok: false, data: null, nonJson: true, status, contentType };
+  }
+}
+
 /**
  * Helper to build auth headers including optional session token and device-level isolation
  */
@@ -176,27 +264,15 @@ export async function handleSignUp(
   }
 
   const endpoint = '/api/auth/signup';
-  let res = await fetch(endpoint, {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      username: cleanUsername,
-      name: cleanUsername,
-      firstName: cleanUsername,
-      email: cleanEmail,
-      password: cleanPassword,
-      confirmPassword: cleanConfirmPassword,
-      state: stateToMigrate,
-    }),
-  });
-
-  if (!res.ok && res.status === 404) {
-    // Fallback to /api/auth/register if needed
-    res = await fetch('/api/auth/register', {
+  let res: Response;
+  try {
+    res = await fetch(endpoint, {
       method: 'POST',
       credentials: 'include',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
       body: JSON.stringify({
         username: cleanUsername,
         name: cleanUsername,
@@ -207,11 +283,45 @@ export async function handleSignUp(
         state: stateToMigrate,
       }),
     });
+
+    if (!res.ok && res.status === 404) {
+      // Fallback to /api/auth/register if needed
+      res = await fetch('/api/auth/register', {
+        method: 'POST',
+        credentials: 'include',
+        headers: {
+          'Content-Type': 'application/json',
+          'Accept': 'application/json',
+        },
+        body: JSON.stringify({
+          username: cleanUsername,
+          name: cleanUsername,
+          firstName: cleanUsername,
+          email: cleanEmail,
+          password: cleanPassword,
+          confirmPassword: cleanConfirmPassword,
+          state: stateToMigrate,
+        }),
+      });
+    }
+  } catch {
+    console.warn('[Auth Response Diagnostic]', { endpoint, reason: 'network_error' });
+    throw new Error(LOGIN_SERVICE_UNAVAILABLE_MESSAGE);
   }
 
-  const data = await res.json();
-  if (!res.ok || !data.success) {
-    throw new Error(data.message || data.error || 'Failed to create account.');
+  const parsed = await parseAuthJsonResponse(res, endpoint);
+  if (!parsed.ok || !parsed.data) {
+    throw new Error(LOGIN_SERVICE_UNAVAILABLE_MESSAGE);
+  }
+  const data = parsed.data;
+  if (!res.ok || !data.success || !data.user?.userId) {
+    const safeMsg =
+      typeof data.message === 'string' && data.message.trim()
+        ? data.message.trim()
+        : res.status >= 500
+          ? LOGIN_SERVICE_UNAVAILABLE_MESSAGE
+          : 'Failed to create account.';
+    throw new Error(safeMsg);
   }
 
   const authUser: AuthUserProfile = {
@@ -259,23 +369,45 @@ export async function handleSignIn(
     throw new Error('Please enter your password.');
   }
 
-  const res = await fetch('/api/auth/login', {
-    method: 'POST',
-    credentials: 'include',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({
-      username: cleanUsername,
-      identifier: cleanUsername,
-      name: cleanUsername,
-      firstName: cleanUsername,
-      password,
-      state: stateToMigrate,
-    }),
-  });
+  let res: Response;
+  try {
+    res = await fetch('/api/auth/login', {
+      method: 'POST',
+      credentials: 'include',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
+      body: JSON.stringify({
+        username: cleanUsername,
+        identifier: cleanUsername,
+        name: cleanUsername,
+        firstName: cleanUsername,
+        password,
+        state: stateToMigrate,
+      }),
+    });
+  } catch {
+    console.warn('[Auth Response Diagnostic]', { endpoint: '/api/auth/login', reason: 'network_error' });
+    throw new Error(LOGIN_SERVICE_UNAVAILABLE_MESSAGE);
+  }
 
-  const data = await res.json();
-  if (!res.ok || !data.success) {
-    throw new Error(data.message || data.error || 'Incorrect Username or password.');
+  const parsed = await parseAuthJsonResponse(res, '/api/auth/login');
+  if (!parsed.ok || !parsed.data) {
+    throw new Error(LOGIN_SERVICE_UNAVAILABLE_MESSAGE);
+  }
+
+  const data = parsed.data;
+  if (!res.ok || !data.success || !data.user?.userId) {
+    const fallbackMessage =
+      res.status >= 500
+        ? 'Unable to complete login right now. Please try again.'
+        : 'Incorrect username or password';
+    const safeMsg =
+      typeof data.message === 'string' && data.message.trim()
+        ? data.message.trim()
+        : fallbackMessage;
+    throw new Error(safeMsg);
   }
 
   const authUser: AuthUserProfile = {
@@ -351,7 +483,23 @@ export async function checkCurrentAuth(): Promise<AuthResult | null> {
       } catch (e) {}
     }
 
-    const data = await res.json();
+    const parsed = await parseAuthJsonResponse(res, '/api/auth/session');
+    if (!parsed.ok || !parsed.data) {
+      const cached = getLocalAuthUser();
+      if (cached) {
+        const localEntitlement = getStoredEntitlement(cached.userId || cached.uid);
+        return {
+          user: cached,
+          hasActiveSubscription: Boolean(localEntitlement && isEntitlementActive(localEntitlement)),
+          subscription: localEntitlement || null,
+          entitlementVerified: false,
+          verificationUnavailable: true,
+        };
+      }
+      return null;
+    }
+
+    const data = parsed.data;
 
     if (data.authenticated && data.user) {
       const activeToken = data.token || freshHeaderToken;
@@ -423,15 +571,27 @@ export async function handlePasswordReset(email: string): Promise<string> {
     throw new Error('Please enter a valid email address.');
   }
 
-  const res = await fetch('/api/auth/forgot-password', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ email: cleanEmail }),
-  });
+  let res: Response;
+  try {
+    res = await fetch('/api/auth/forgot-password', {
+      method: 'POST',
+      headers: {
+        'Content-Type': 'application/json',
+        'Accept': 'application/json',
+      },
+      body: JSON.stringify({ email: cleanEmail }),
+    });
+  } catch {
+    throw new Error(LOGIN_SERVICE_UNAVAILABLE_MESSAGE);
+  }
 
-  const data = await res.json();
+  const parsed = await parseAuthJsonResponse(res, '/api/auth/forgot-password');
+  if (!parsed.ok || !parsed.data) {
+    throw new Error(LOGIN_SERVICE_UNAVAILABLE_MESSAGE);
+  }
+  const data = parsed.data;
   if (!res.ok) {
-    throw new Error(data.message || data.error || 'Failed to request password reset.');
+    throw new Error(data.message || 'Failed to request password reset.');
   }
   return data.message || 'If an account exists for this email, password reset instructions have been generated.';
 }
