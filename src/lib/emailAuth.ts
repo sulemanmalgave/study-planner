@@ -10,7 +10,7 @@
  * - Safe, non-destructive local workspace data association
  */
 
-import { DatabaseSchema, UserProfile, Subscription } from '../types';
+import type { DatabaseSchema, UserProfile, Subscription } from '../types';
 import { getStoredEntitlement, isEntitlementActive, clearStoredEntitlement } from './entitlement';
 
 const clearWorkspaceCacheOnAccountSwitch = (newUserId?: string | null) => {
@@ -70,6 +70,7 @@ export interface AuthResult {
   subscription: Subscription | null;
   entitlementVerified?: boolean;
   verificationUnavailable?: boolean;
+  unavailable?: boolean;
 }
 
 export const DEVICE_ID_STORAGE_KEY = 'studyflow_device_id';
@@ -444,24 +445,32 @@ export async function handleSignIn(
  * Check current authenticated session with the server.
  */
 export async function checkCurrentAuth(): Promise<AuthResult | null> {
-  try {
-    let res = await fetch('/api/auth/session', {
-      credentials: 'include',
-      headers: getAuthHeaders(),
-    });
-
-    if (!res.ok || res.status === 404) {
-      res = await fetch('/api/auth/me', {
+  const fetchWithTimeout = async (url: string): Promise<Response> => {
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
+    try {
+      return await fetch(url, {
         credentials: 'include',
         headers: getAuthHeaders(),
+        ...(controller ? { signal: controller.signal } : {}),
       });
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
+  };
+
+  try {
+    let res = await fetchWithTimeout('/api/auth/session');
+
+    if (res.status === 404) {
+      res = await fetchWithTimeout('/api/auth/me');
     }
 
     if (!res.ok) {
       if (res.status === 401 || res.status === 403) {
         return null;
       }
-      // Transient server error (5xx): preserve cached verified session and user-scoped entitlement
+      // Transient server/Firestore error (5xx / 503): preserve cached verified session and user-scoped entitlement
       const cached = getLocalAuthUser();
       if (cached) {
         const localEntitlement = getStoredEntitlement(cached.userId || cached.uid);
@@ -471,6 +480,7 @@ export async function checkCurrentAuth(): Promise<AuthResult | null> {
           subscription: localEntitlement || null,
           entitlementVerified: false,
           verificationUnavailable: true,
+          unavailable: true,
         };
       }
       return null;
@@ -494,6 +504,7 @@ export async function checkCurrentAuth(): Promise<AuthResult | null> {
           subscription: localEntitlement || null,
           entitlementVerified: false,
           verificationUnavailable: true,
+          unavailable: true,
         };
       }
       return null;
@@ -518,13 +529,25 @@ export async function checkCurrentAuth(): Promise<AuthResult | null> {
         photoURL: null,
       };
       saveLocalAuthUser(authUser);
+
+      const isUnavailable = Boolean(
+        data.verificationUnavailable || data.unavailable || data.entitlementVerified === false
+      );
+      const cachedEntitlement = isUnavailable ? getStoredEntitlement(authUser.userId) : null;
+      const effectiveSubscription = isUnavailable
+        ? (cachedEntitlement || data.subscription || null)
+        : (data.subscription || null);
+
       return {
         user: authUser,
         token: activeToken || undefined,
-        hasActiveSubscription: Boolean(data.hasActiveSubscription),
-        subscription: data.subscription || null,
-        entitlementVerified: data.entitlementVerified !== false && !data.verificationUnavailable,
-        verificationUnavailable: Boolean(data.verificationUnavailable),
+        hasActiveSubscription: isUnavailable
+          ? Boolean(effectiveSubscription && isEntitlementActive(effectiveSubscription))
+          : Boolean(data.hasActiveSubscription),
+        subscription: effectiveSubscription,
+        entitlementVerified: !isUnavailable,
+        verificationUnavailable: isUnavailable,
+        unavailable: isUnavailable,
       };
     }
   } catch (err) {
@@ -539,6 +562,7 @@ export async function checkCurrentAuth(): Promise<AuthResult | null> {
         subscription: localEntitlement || null,
         entitlementVerified: false,
         verificationUnavailable: true,
+        unavailable: true,
       };
     }
   }

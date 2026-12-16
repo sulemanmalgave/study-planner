@@ -34,6 +34,8 @@ import {
   reconcilePayPalEntitlementFromApi,
   classifyPayPalPlan,
   addPlanDuration,
+  buildPayPalInvoiceId,
+  extractPayPalUserIdFromInvoiceId,
   type PayPalCredentials,
   type PayPalVerifiedRecord,
 } from './src/server/paypalService.js';
@@ -53,6 +55,12 @@ import {
   getActivePlatformAdapter,
   hashSessionToken,
   verifyFirebaseIdTokenWithAdmin,
+  isProductionRuntime,
+  assertFirestoreProductionConfigured,
+  createDefaultWorkspaceState,
+  isValidUserAudioLectureRecord,
+  getPlatformDatabaseId,
+  type PersistentPairingSessionRecord,
   type SupportRequestStatus,
 } from './src/server/firestorePersistence.js';
 import {
@@ -78,6 +86,10 @@ const ALLOWED_MATERIAL_EXTENSIONS = ['.pdf', '.doc', '.docx', '.jpg', '.jpeg', '
 
 // Detect serverless environment (e.g. Vercel, AWS Lambda) where process.cwd() is read-only (/var/task)
 const isServerless = Boolean(process.env.VERCEL || process.env.AWS_LAMBDA_FUNCTION_NAME || process.env.LAMBDA_TASK_ROOT);
+
+// Authoritative persistence mode: true whenever production runtime, serverless runtime, or Firestore adapter is active
+const isFirestoreAuthoritativeMode = (): boolean =>
+  isProductionRuntime() || isServerless || getActivePlatformAdapter().isConfigured;
 
 // Local uploads directory is only created in persistent environments (local development / VPS)
 const UPLOADS_MATERIALS_DIR = isServerless ? null : path.join(process.cwd(), 'uploads', 'materials');
@@ -829,6 +841,10 @@ const getPendingOrdersFilePath = () => {
 };
 
 const loadPendingOrdersFromDisk = (): Map<string, PendingOrderRecord> => {
+  // Never rely on /tmp or local JSON files in production/serverless/Firestore mode
+  if (isFirestoreAuthoritativeMode()) {
+    return new Map<string, PendingOrderRecord>();
+  }
   try {
     const tmpPath = path.join('/tmp', 'pending_orders.json');
     const cwdPath = path.join(process.cwd(), 'pending_orders.json');
@@ -874,43 +890,45 @@ const savePendingOrderAsync = async (
   orderData: PendingOrderRecord,
   billingType: 'one_time' | 'recurring' = 'one_time'
 ): Promise<void> => {
-  pendingOrders.set(orderId, orderData);
   const platform = getActivePlatformAdapter();
   if (platform.isConfigured) {
-    try {
-      await platform.savePendingOrder({
-        orderId,
-        userId: orderData.userId || '',
-        userEmail: orderData.userEmail || null,
-        planType: orderData.planType,
-        provider: orderData.provider,
-        billingType,
-        billingCountry: orderData.country,
-        amount: orderData.amount,
-        currency: orderData.currency,
-        createdAt: new Date(orderData.createdAt || Date.now()).toISOString(),
-      });
-    } catch (err) {
-      console.warn('[Pending Orders Firestore Warning]', (err as Error)?.message);
-    }
+    await platform.savePendingOrder({
+      orderId,
+      userId: orderData.userId || '',
+      userEmail: orderData.userEmail || null,
+      planType: orderData.planType,
+      provider: orderData.provider,
+      billingType,
+      billingCountry: orderData.country,
+      amount: orderData.amount,
+      currency: orderData.currency,
+      createdAt: new Date(orderData.createdAt || Date.now()).toISOString(),
+    });
+    pendingOrders.set(orderId, orderData);
+    return;
   }
-  if (!isServerless) {
-    try {
-      const disk = loadPendingOrdersFromDisk();
-      disk.set(orderId, orderData);
-      const obj: Record<string, PendingOrderRecord> = {};
-      for (const [k, v] of disk.entries()) {
-        obj[k] = v;
-      }
-      const targetPath = getPendingOrdersFilePath();
-      fs.writeFileSync(targetPath, JSON.stringify(obj, null, 2));
-    } catch (err) {
-      console.warn('[Failed to persist pending order to disk]', err);
+  if (isProductionRuntime() || isServerless) {
+    throw new Error('PERSISTENT_STORE_NOT_CONFIGURED: Persistent Firestore is required for pending orders in production.');
+  }
+  pendingOrders.set(orderId, orderData);
+  try {
+    const disk = loadPendingOrdersFromDisk();
+    disk.set(orderId, orderData);
+    const obj: Record<string, PendingOrderRecord> = {};
+    for (const [k, v] of disk.entries()) {
+      obj[k] = v;
     }
+    const targetPath = getPendingOrdersFilePath();
+    fs.writeFileSync(targetPath, JSON.stringify(obj, null, 2));
+  } catch (err) {
+    console.warn('[Failed to persist pending order to disk]', err);
   }
 };
 
 const getPendingOrder = (orderId: string): PendingOrderRecord | undefined => {
+  if (isFirestoreAuthoritativeMode()) {
+    return undefined;
+  }
   if (pendingOrders.has(orderId)) {
     return pendingOrders.get(orderId);
   }
@@ -924,31 +942,29 @@ const getPendingOrder = (orderId: string): PendingOrderRecord | undefined => {
 };
 
 const getPendingOrderAsync = async (orderId: string): Promise<PendingOrderRecord | undefined> => {
-  const local = getPendingOrder(orderId);
-  if (local) return local;
   const platform = getActivePlatformAdapter();
   if (platform.isConfigured) {
-    try {
-      const doc = await platform.getPendingOrder(orderId);
-      if (doc) {
-        const rec: PendingOrderRecord = {
-          amount: doc.amount,
-          currency: doc.currency,
-          planType: doc.planType,
-          country: doc.billingCountry,
-          provider: doc.provider,
-          createdAt: new Date(doc.createdAt).getTime() || Date.now(),
-          userId: doc.userId,
-          userEmail: doc.userEmail || undefined,
-        };
-        pendingOrders.set(orderId, rec);
-        return rec;
-      }
-    } catch {
-      // Non-fatal
+    const doc = await platform.getPendingOrder(orderId);
+    if (doc) {
+      const rec: PendingOrderRecord = {
+        amount: doc.amount,
+        currency: doc.currency,
+        planType: doc.planType,
+        country: doc.billingCountry,
+        provider: doc.provider,
+        createdAt: new Date(doc.createdAt).getTime() || Date.now(),
+        userId: doc.userId,
+        userEmail: doc.userEmail || undefined,
+      };
+      pendingOrders.set(orderId, rec);
+      return rec;
     }
+    return undefined;
   }
-  return undefined;
+  if (isProductionRuntime() || isServerless) {
+    throw new Error('PERSISTENT_STORE_NOT_CONFIGURED: Persistent Firestore is required for pending orders in production.');
+  }
+  return getPendingOrder(orderId);
 };
 
 const removePendingOrderAsync = async (orderId: string): Promise<void> => {
@@ -956,8 +972,9 @@ const removePendingOrderAsync = async (orderId: string): Promise<void> => {
   const platform = getActivePlatformAdapter();
   if (platform.isConfigured) {
     await platform.deletePendingOrder(orderId).catch(() => {});
+    return;
   }
-  if (!isServerless) {
+  if (!isServerless && !isProductionRuntime()) {
     try {
       const disk = loadPendingOrdersFromDisk();
       if (disk.has(orderId)) {
@@ -1143,9 +1160,9 @@ export function isRealUserAudioLecture(lecture: any): boolean {
   return true;
 }
 
-// Global cross-store lookup helper for audio lectures to ensure 100% resilience across session boundaries
+// Global cross-store lookup helper for audio lectures (strictly disabled in Firestore/production mode to prevent /tmp & cross-tenant file reads)
 export function findLectureInAnyDb(id: string): any | null {
-  if (!id) return null;
+  if (!id || isFirestoreAuthoritativeMode()) return null;
   try {
     // 1. Search active in-memory cache maps
     for (const [, memDb] of inMemoryDbMap.entries()) {
@@ -1153,20 +1170,18 @@ export function findLectureInAnyDb(id: string): any | null {
       if (found) return found;
     }
 
-    // 2. Search both /tmp and process.cwd() for database files
-    const lookupDirs = Array.from(new Set(['/tmp', process.cwd()])).filter(d => fs.existsSync(d));
-    for (const baseDir of lookupDirs) {
-      try {
-        const files = fs.readdirSync(baseDir).filter(f => f.startsWith('server_db') && f.endsWith('.json'));
-        for (const file of files) {
-          try {
-            const fullPath = path.join(baseDir, file);
-            const data = JSON.parse(fs.readFileSync(fullPath, 'utf-8'));
-            const found = (data.audioLectures || []).find((al: any) => al && al.id === id);
-            if (found) return found;
-          } catch {}
-        }
-      } catch {}
+    // 2. Local dev non-Firestore disk lookup
+    const baseDir = process.cwd();
+    if (fs.existsSync(baseDir)) {
+      const files = fs.readdirSync(baseDir).filter(f => f.startsWith('server_db') && f.endsWith('.json'));
+      for (const file of files) {
+        try {
+          const fullPath = path.join(baseDir, file);
+          const data = JSON.parse(fs.readFileSync(fullPath, 'utf-8'));
+          const found = (data.audioLectures || []).find((al: any) => al && al.id === id);
+          if (found) return found;
+        } catch {}
+      }
     }
   } catch (err) {
     console.warn('[Storage] Error looking up lecture across DB files:', err);
@@ -1174,9 +1189,9 @@ export function findLectureInAnyDb(id: string): any | null {
   return null;
 }
 
-// Global cross-store lookup helper for study materials to ensure resilience across session boundaries
+// Global cross-store lookup helper for study materials (strictly disabled in Firestore/production mode)
 export function findMaterialInAnyDb(idOrFilename: string): any | null {
-  if (!idOrFilename) return null;
+  if (!idOrFilename || isFirestoreAuthoritativeMode()) return null;
   try {
     // 1. Search active in-memory cache maps
     for (const [, memDb] of inMemoryDbMap.entries()) {
@@ -1194,30 +1209,28 @@ export function findMaterialInAnyDb(idOrFilename: string): any | null {
       if (found) return found;
     }
 
-    // 2. Search both /tmp and process.cwd() for database files
-    const lookupDirs = Array.from(new Set(['/tmp', process.cwd()])).filter(d => fs.existsSync(d));
-    for (const baseDir of lookupDirs) {
-      try {
-        const files = fs.readdirSync(baseDir).filter(f => f.startsWith('server_db') && f.endsWith('.json'));
-        for (const file of files) {
-          try {
-            const fullPath = path.join(baseDir, file);
-            const data = JSON.parse(fs.readFileSync(fullPath, 'utf-8'));
-            const found = (data.studyMaterials || []).find((m: any) =>
-              m && (
-                m.id === idOrFilename ||
-                m.materialId === idOrFilename ||
-                (m.storagePath && m.storagePath.includes(idOrFilename)) ||
-                (m.storageKey && m.storageKey.includes(idOrFilename)) ||
-                m.originalFileName === idOrFilename ||
-                m.fileName === idOrFilename ||
-                m.name === idOrFilename
-              )
-            );
-            if (found) return found;
-          } catch {}
-        }
-      } catch {}
+    // 2. Local dev non-Firestore disk lookup
+    const baseDir = process.cwd();
+    if (fs.existsSync(baseDir)) {
+      const files = fs.readdirSync(baseDir).filter(f => f.startsWith('server_db') && f.endsWith('.json'));
+      for (const file of files) {
+        try {
+          const fullPath = path.join(baseDir, file);
+          const data = JSON.parse(fs.readFileSync(fullPath, 'utf-8'));
+          const found = (data.studyMaterials || []).find((m: any) =>
+            m && (
+              m.id === idOrFilename ||
+              m.materialId === idOrFilename ||
+              (m.storagePath && m.storagePath.includes(idOrFilename)) ||
+              (m.storageKey && m.storageKey.includes(idOrFilename)) ||
+              m.originalFileName === idOrFilename ||
+              m.fileName === idOrFilename ||
+              m.name === idOrFilename
+            )
+          );
+          if (found) return found;
+        } catch {}
+      }
     }
   } catch (err) {
     console.warn('[Storage] Error looking up material across DB files:', err);
@@ -1439,8 +1452,8 @@ const getLedgerFilePath = (forWriting: boolean = false) => {
 };
 
 const readSubscriptionsLedger = (): StoredSubscriptionLedgerEntry[] => {
-  // Never read ephemeral /tmp/subscriptions_ledger.json in serverless when persistent Firestore is active
-  if (isServerless && getPersistentStoreStatus().configured) {
+  // Never read ephemeral /tmp or local subscriptions_ledger.json in production/serverless/Firestore mode
+  if (isFirestoreAuthoritativeMode()) {
     return [];
   }
   try {
@@ -1458,8 +1471,8 @@ const readSubscriptionsLedger = (): StoredSubscriptionLedgerEntry[] => {
 };
 
 const writeSubscriptionsLedger = (ledger: StoredSubscriptionLedgerEntry[]) => {
-  // Never write subscriptions to ephemeral /tmp in serverless when persistent Firestore is active
-  if (isServerless && getPersistentStoreStatus().configured) {
+  // Never write ephemeral /tmp or local subscriptions_ledger.json in production/serverless/Firestore mode
+  if (isFirestoreAuthoritativeMode()) {
     return;
   }
   try {
@@ -1488,6 +1501,8 @@ interface StoredUserRecord {
   name: string;
   email: string;
   passwordHash?: string; // bcrypt hash ($2a$10$...) - NEVER stored in plain text or sent to browser
+  googleId?: string;
+  authProvider?: 'native' | 'google' | 'firebase';
   emailVerified: boolean;
   createdAt: string;
   updatedAt: string;
@@ -1580,6 +1595,10 @@ const clearAuthRateLimit = (key: string) => {
 };
 
 const readUsers = (): StoredUserRecord[] => {
+  // Never read local or /tmp users_db.json in production/serverless/Firestore mode
+  if (isFirestoreAuthoritativeMode()) {
+    return [];
+  }
   try {
     const filePath = getUsersFilePath(false);
     if (!fs.existsSync(filePath)) {
@@ -1597,7 +1616,6 @@ const readUsers = (): StoredUserRecord[] => {
       inMemoryUsersList = diskUsers;
       return inMemoryUsersList;
     }
-    // Preserve newer in-memory users (e.g., serverless registrations) while merging any missing legacy disk users
     const byId = new Map<string, StoredUserRecord>();
     for (const u of diskUsers) {
       byId.set(u.userId, u);
@@ -1614,6 +1632,9 @@ const readUsers = (): StoredUserRecord[] => {
 };
 
 const writeUsers = (users: StoredUserRecord[]) => {
+  if (isFirestoreAuthoritativeMode()) {
+    return;
+  }
   inMemoryUsersList = users;
   try {
     const filePath = getUsersFilePath(true);
@@ -1624,6 +1645,9 @@ const writeUsers = (users: StoredUserRecord[]) => {
 };
 
 const readSessions = (): Map<string, StoredSessionRecord> => {
+  if (isFirestoreAuthoritativeMode()) {
+    return new Map();
+  }
   try {
     const filePath = getSessionsFilePath(false);
     if (fs.existsSync(filePath)) {
@@ -1640,7 +1664,6 @@ const readSessions = (): Map<string, StoredSessionRecord> => {
 };
 
 const saveSession = (session: StoredSessionRecord) => {
-  inMemorySessionsMap.set(session.token, session);
   const platform = getActivePlatformAdapter();
   if (platform.isConfigured) {
     platform
@@ -1653,25 +1676,29 @@ const saveSession = (session: StoredSessionRecord) => {
         revokedAt: null,
       })
       .catch((err) => console.warn('[Sessions Firestore Warning]', (err as Error)?.message));
+    return;
   }
-  if (!isServerless) {
-    try {
-      const filePath = getSessionsFilePath(true);
-      const activeList = Array.from(inMemorySessionsMap.values()).filter(s => s.expiresAt > Date.now());
-      fs.writeFileSync(filePath, JSON.stringify(activeList, null, 2));
-    } catch (err) {
-      console.warn('[Sessions] Could not write sessions:', err);
-    }
+  if (isProductionRuntime() || isServerless) {
+    return;
+  }
+  inMemorySessionsMap.set(session.token, session);
+  try {
+    const filePath = getSessionsFilePath(true);
+    const activeList = Array.from(inMemorySessionsMap.values()).filter(s => s.expiresAt > Date.now());
+    fs.writeFileSync(filePath, JSON.stringify(activeList, null, 2));
+  } catch (err) {
+    console.warn('[Sessions] Could not write sessions:', err);
   }
 };
 
 const deleteSession = (token: string) => {
-  inMemorySessionsMap.delete(token);
   const platform = getActivePlatformAdapter();
   if (platform.isConfigured) {
     platform.revokeSession(hashSessionToken(token)).catch(() => {});
+    return;
   }
-  if (!isServerless) {
+  inMemorySessionsMap.delete(token);
+  if (!isServerless && !isProductionRuntime()) {
     try {
       const filePath = getSessionsFilePath(true);
       const activeList = Array.from(inMemorySessionsMap.values()).filter(s => s.token !== token && s.expiresAt > Date.now());
@@ -1683,6 +1710,7 @@ const deleteSession = (token: string) => {
 };
 
 const findSessionByToken = (token: string): StoredSessionRecord | undefined => {
+  if (isFirestoreAuthoritativeMode()) return undefined;
   if (!token || typeof token !== 'string') return undefined;
   const cleanToken = token.trim();
   if (!cleanToken) return undefined;
@@ -1703,13 +1731,14 @@ const findSessionByToken = (token: string): StoredSessionRecord | undefined => {
 };
 
 const findUserByEmail = (email: string): StoredUserRecord | undefined => {
+  if (isFirestoreAuthoritativeMode()) return undefined;
   if (!email) return undefined;
   const users = readUsers();
   const normalized = email.trim().toLowerCase();
   const found = users.find(u => u.email && u.email.trim().toLowerCase() === normalized);
   if (found) return found;
 
-  // Check subscriptions ledger for paying customer email
+  // Check subscriptions ledger for paying customer email (local dev only)
   try {
     const ledger = readSubscriptionsLedger();
     const ledgerEntry = ledger.find(e => e.userEmail && e.userEmail.trim().toLowerCase() === normalized);
@@ -1731,12 +1760,13 @@ const findUserByEmail = (email: string): StoredUserRecord | undefined => {
 };
 
 const findUserById = (userId: string): StoredUserRecord | undefined => {
+  if (isFirestoreAuthoritativeMode()) return undefined;
   if (!userId) return undefined;
   const users = readUsers();
   const found = users.find(u => u.userId === userId || (u as any).id === userId || (u as any).uid === userId);
   if (found) return found;
 
-  // Check subscriptions ledger
+  // Check subscriptions ledger (local dev only)
   try {
     const ledger = readSubscriptionsLedger();
     const ledgerEntry = ledger.find(e => e.userId === userId);
@@ -1754,7 +1784,7 @@ const findUserById = (userId: string): StoredUserRecord | undefined => {
     }
   } catch (e) {}
 
-  // Check if user database file exists on disk or in /tmp
+  // Check if user database file exists on disk (local dev only)
   try {
     const dbFile = getDbFilePath(userId, false, false);
     if (fs.existsSync(dbFile)) {
@@ -1779,22 +1809,24 @@ const findUserById = (userId: string): StoredUserRecord | undefined => {
 };
 
 const findUserByName = (name: string): StoredUserRecord | undefined => {
+  if (isFirestoreAuthoritativeMode()) return undefined;
   const users = readUsers();
   const normalized = name.trim().toLowerCase();
   return users.find(u => u.name.trim().toLowerCase() === normalized);
 };
 
 const findUsersByName = (name: string): StoredUserRecord[] => {
+  if (isFirestoreAuthoritativeMode()) return [];
   const users = readUsers();
   const normalized = name.trim().toLowerCase();
   return users.filter(u => u.name.trim().toLowerCase() === normalized);
 };
 
 /**
- * Find user by Username, Name, or Email (case-insensitive)
- * Ensures full backward compatibility with all existing user accounts
+ * Find user by Username, Name, or Email (local dev non-Firestore mode only)
  */
 const findUserByUsername = (usernameOrIdentifier: string): StoredUserRecord | undefined => {
+  if (isFirestoreAuthoritativeMode()) return undefined;
   const users = readUsers();
   const raw = usernameOrIdentifier.trim();
   const normalized = raw.toLowerCase();
@@ -1816,8 +1848,6 @@ const findUserByUsername = (usernameOrIdentifier: string): StoredUserRecord | un
 
   if (matches.length === 1) return matches[0];
   if (matches.length > 1) {
-    // If multiple accounts match (e.g. legacy cross-migration records),
-    // prioritize the account with an active subscription in ledger or DB
     const subUser = matches.find(u => {
       const activeEntry = getActiveSubscriptionFromLedger(u.userId, u.email);
       return Boolean(activeEntry);
@@ -1830,23 +1860,33 @@ const findUserByUsername = (usernameOrIdentifier: string): StoredUserRecord | un
 };
 
 /**
- * Check if a username is already taken by any existing registered account
+ * Check if a username is already taken (local dev non-Firestore mode)
  */
 const isUsernameTaken = (username: string): boolean => {
+  if (isFirestoreAuthoritativeMode()) return false;
   const users = readUsers();
   const normalized = username.trim().toLowerCase();
-  return users.some(u => 
+  return users.some(u =>
     (u.username && u.username.trim().toLowerCase() === normalized) ||
     (u.name && u.name.trim().toLowerCase() === normalized)
   );
 };
 
 const upsertUser = (user: StoredUserRecord): StoredUserRecord => {
-  const users = readUsers();
   const normalizedUsername = (user.username || user.name).trim();
   user.username = normalizedUsername;
+  const platform = getActivePlatformAdapter();
+  if (isFirestoreAuthoritativeMode()) {
+    if (platform.isConfigured) {
+      platform
+        .saveUser(user)
+        .catch((err) => console.warn('[Users Firestore Warning]', (err as Error)?.message));
+    }
+    return user;
+  }
+  const users = readUsers();
   const idx = users.findIndex(
-    u => u.userId === user.userId || 
+    u => u.userId === user.userId ||
       (u.username && u.username.trim().toLowerCase() === normalizedUsername.toLowerCase()) ||
       (user.email && u.email.trim().toLowerCase() === user.email.trim().toLowerCase())
   );
@@ -1859,7 +1899,6 @@ const upsertUser = (user: StoredUserRecord): StoredUserRecord => {
     savedUser = user;
   }
   inMemoryUsersList = users;
-  const platform = getActivePlatformAdapter();
   if (platform.isConfigured) {
     platform
       .saveUser(savedUser)
@@ -1872,8 +1911,8 @@ const upsertUser = (user: StoredUserRecord): StoredUserRecord => {
 };
 
 /**
- * Hydrates a user record from persistent Firestore (survives Vercel cold starts)
- * while seamlessly falling back to legacy local users_db.json records without forcing re-registration.
+ * Queries persistent Cloud Firestore (single source of truth in production/serverless).
+ * Only falls back to local JSON users_db.json in non-Firestore local dev environments.
  * Distinguishes "user not found" from "persistent database temporarily unavailable".
  */
 const findUserPersistentDetailedAsync = async (params: {
@@ -1882,7 +1921,6 @@ const findUserPersistentDetailedAsync = async (params: {
   usernameOrIdentifier?: string;
 }): Promise<{ user: StoredUserRecord | undefined; dbUnavailable: boolean }> => {
   const platform = getActivePlatformAdapter();
-  let dbUnavailable = false;
   if (platform.isConfigured) {
     try {
       let found: StoredUserRecord | null = null;
@@ -1895,17 +1933,15 @@ const findUserPersistentDetailedAsync = async (params: {
       if (!found && params.usernameOrIdentifier) {
         found = await platform.findUserByUsername(params.usernameOrIdentifier);
       }
-      if (found) {
-        // Cache in memory for synchronous downstream helpers in this request
-        const idx = inMemoryUsersList.findIndex((u) => u.userId === found!.userId);
-        if (idx >= 0) inMemoryUsersList[idx] = { ...inMemoryUsersList[idx], ...found };
-        else inMemoryUsersList.push(found);
-        return { user: found, dbUnavailable: false };
-      }
+      return { user: found || undefined, dbUnavailable: false };
     } catch (err) {
-      dbUnavailable = true;
       console.warn('[Users Firestore Read Warning]', (err as Error)?.message);
+      return { user: undefined, dbUnavailable: true };
     }
+  }
+
+  if (isProductionRuntime() || isServerless) {
+    return { user: undefined, dbUnavailable: true };
   }
 
   const legacy =
@@ -1913,11 +1949,7 @@ const findUserPersistentDetailedAsync = async (params: {
     (params.email ? findUserByEmail(params.email) : undefined) ||
     (params.usernameOrIdentifier ? findUserByUsername(params.usernameOrIdentifier) : undefined);
 
-  // Non-destructive backfill into Firestore so future cold starts always find existing customers
-  if (legacy && platform.isConfigured && !dbUnavailable) {
-    platform.saveUser(legacy).catch(() => {});
-  }
-  return { user: legacy, dbUnavailable };
+  return { user: legacy, dbUnavailable: false };
 };
 
 const findUserPersistentAsync = async (params: {
@@ -1943,16 +1975,31 @@ const flushPendingWorkspaceWrite = async (userId?: string): Promise<void> => {
   }
 };
 
+export interface WorkspaceHydrationResult {
+  ok: boolean;
+  found: boolean;
+  unavailable: boolean;
+  state?: DatabaseSchema;
+}
+
 /**
  * Hydrates a user's workspace from persistent Cloud Firestore into request memory before readDB runs.
+ * Never swallows temporary Firestore outages into empty workspace creation.
  */
 const hydrateWorkspaceFromFirestoreAsync = async (
   userId?: string,
   userEmail?: string
-): Promise<void> => {
-  if (!isRealAccountUserId(userId)) return;
+): Promise<WorkspaceHydrationResult> => {
+  if (!isRealAccountUserId(userId)) {
+    return { ok: true, found: false, unavailable: false };
+  }
   const platform = getActivePlatformAdapter();
-  if (!platform.isConfigured) return;
+  if (!platform.isConfigured) {
+    if (isProductionRuntime() || isServerless) {
+      return { ok: false, found: false, unavailable: true };
+    }
+    return { ok: true, found: false, unavailable: false };
+  }
 
   await flushPendingWorkspaceWrite(userId);
 
@@ -1968,13 +2015,18 @@ const hydrateWorkspaceFromFirestoreAsync = async (
         exams: Array.isArray(remote.exams) ? remote.exams : [],
         notes: Array.isArray(remote.notes) ? remote.notes : [],
         studySessions: Array.isArray(remote.studySessions) ? remote.studySessions : [],
-        audioLectures: Array.isArray(remote.audioLectures) ? remote.audioLectures.filter(isRealUserAudioLecture) : [],
+        audioLectures: Array.isArray(remote.audioLectures)
+          ? remote.audioLectures.filter((al) => isRealUserAudioLecture(al) && isValidUserAudioLectureRecord(al))
+          : [],
         studyMaterials: Array.isArray(remote.studyMaterials) ? remote.studyMaterials : [],
       };
       inMemoryDbMap.set(memKey, hydrated);
+      return { ok: true, found: true, unavailable: false, state: hydrated };
     }
+    return { ok: true, found: false, unavailable: false };
   } catch (err) {
     console.warn('[Workspace Firestore Hydrate Warning]', (err as Error)?.message);
+    return { ok: false, found: false, unavailable: true };
   }
 };
 
@@ -2283,11 +2335,16 @@ const resolveAuthoritativeSubscriptionAsync = async (
     };
   }
 
-  const localActive = getActiveSubscriptionFromLedger(userId, userEmail);
-  const localExpired = !localActive ? getLatestExpiredSubscriptionFromLedger(userId, userEmail) : null;
-  const localCanonical = localActive
-    ? ledgerEntryToCanonicalRecord(localActive, userId, userEmail)
-    : (localExpired ? ledgerEntryToCanonicalRecord(localExpired, userId, userEmail) : null);
+  // Only consult local JSON subscriptions ledger in local dev non-Firestore mode
+  const localCanonical = !isFirestoreAuthoritativeMode()
+    ? (() => {
+        const localActive = getActiveSubscriptionFromLedger(userId, userEmail);
+        const localExpired = !localActive ? getLatestExpiredSubscriptionFromLedger(userId, userEmail) : null;
+        return localActive
+          ? ledgerEntryToCanonicalRecord(localActive, userId, userEmail)
+          : (localExpired ? ledgerEntryToCanonicalRecord(localExpired, userId, userEmail) : null);
+      })()
+    : null;
 
   const authRes = await getAuthoritativeSubscription(userId, userEmail, localCanonical);
   if (authRes.unavailable) {
@@ -2352,15 +2409,19 @@ const normalizePlanType = (
 
 let inMemoryDbMap = new Map<string, DatabaseSchema>();
 
-// Database utility helpers with account isolation support and redundant backup persistence
-const readDB = (userId?: string, userEmail?: string): DatabaseSchema => {
+// Database utility helpers with strict Firestore persistence in production/serverless mode
+const readDB = (userId?: string, userEmail?: string, req?: express.Request): DatabaseSchema => {
   const memKey = userId ? `user_${userId}` : 'default';
-  const platformConfigured = getActivePlatformAdapter().isConfigured;
+  const authoritativeMode = isFirestoreAuthoritativeMode();
+  const reqAuthSub = (req as any)?.authoritativeSubscription;
 
-  // In serverless or Firestore-backed mode, inMemoryDbMap is hydrated directly from Cloud Firestore
-  // before every authenticated request and updated synchronously by writeDB — never let stale /tmp shadow it.
-  if ((isServerless || platformConfigured) && inMemoryDbMap.has(memKey)) {
-    const cached = inMemoryDbMap.get(memKey)!;
+  // In Firestore-backed / production mode, read ONLY from Firestore-hydrated request cache or clean defaults — never local/tmp JSON.
+  if (authoritativeMode) {
+    let cached = inMemoryDbMap.get(memKey);
+    if (!cached) {
+      cached = createDefaultWorkspaceState(userId, userEmail);
+      inMemoryDbMap.set(memKey, cached);
+    }
     if (!cached.courses) cached.courses = [];
     if (!cached.timetable) cached.timetable = [];
     if (!cached.assignments) cached.assignments = [];
@@ -2373,13 +2434,17 @@ const readDB = (userId?: string, userEmail?: string): DatabaseSchema => {
       cached.audioLectures = cached.audioLectures.filter(isRealUserAudioLecture);
     }
     if (!cached.studyMaterials) cached.studyMaterials = [];
-    if (!cached.profile) cached.profile = getInitialDatabaseState().profile;
-    const resolvedEmail = cached.profile.email || userEmail;
-    cached.profile.subscription = resolveAuthoritativeSubscription(
-      userId,
-      resolvedEmail,
-      cached.profile.subscription?.billingCountry || 'US'
-    );
+    if (!cached.profile) cached.profile = createDefaultWorkspaceState(userId, userEmail).profile;
+    if (isRealAccountUserId(userId)) {
+      cached.profile.userId = userId;
+    }
+    if (isRealNonInternalEmail(userEmail) && !cached.profile.email) {
+      cached.profile.email = userEmail;
+    }
+    // Preserve hydrated workspace subscription unless req explicitly carries a verified subscription update; NEVER overwrite to free from empty local ledger!
+    if (reqAuthSub && reqAuthSub.verified && !reqAuthSub.unavailable && reqAuthSub.subscription) {
+      cached.profile.subscription = reqAuthSub.subscription;
+    }
     return cached;
   }
 
@@ -2505,27 +2570,76 @@ const readDB = (userId?: string, userEmail?: string): DatabaseSchema => {
   }
 };
 
-const writeDB = (data: DatabaseSchema, userId?: string, userEmail?: string) => {
+const writeDB = (
+  data: DatabaseSchema,
+  userId?: string,
+  userEmail?: string,
+  options?: { preserveSubscription?: boolean }
+) => {
   const memKey = userId ? `user_${userId}` : 'default';
-  // Authoritative server-ledger enforcement: always write ledger-verified subscription status
-  const resolvedEmail = data.profile?.email || userEmail;
-  data.profile.subscription = resolveAuthoritativeSubscription(
-    userId,
-    resolvedEmail,
-    data.profile?.subscription?.billingCountry || 'US'
-  );
+  const authoritativeMode = isFirestoreAuthoritativeMode();
+  const platform = getActivePlatformAdapter();
+
+  if (!authoritativeMode) {
+    const resolvedEmail = data.profile?.email || userEmail;
+    if (!options?.preserveSubscription) {
+      data.profile.subscription = resolveAuthoritativeSubscription(
+        userId,
+        resolvedEmail,
+        data.profile?.subscription?.billingCountry || 'US'
+      );
+    }
+  } else {
+    // Ensure valid workspace shape without clobbering existing active subscription from empty local ledger
+    if (isRealAccountUserId(userId) && data.profile) {
+      data.profile.userId = userId;
+    }
+    if (isRealNonInternalEmail(userEmail) && data.profile && !data.profile.email) {
+      data.profile.email = userEmail;
+    }
+  }
 
   inMemoryDbMap.set(memKey, data);
 
-  // 1. Primary authoritative persistence: Cloud Firestore /workspaces/{userId} (survives Vercel cold starts)
-  const platform = getActivePlatformAdapter();
+  // 1. Primary authoritative persistence: Cloud Firestore workspaces/{userId}
   if (platform.isConfigured && isRealAccountUserId(userId)) {
     const uid = userId!;
     const prev = pendingWorkspaceWrites.get(uid) || Promise.resolve();
     const snapshot = { ...data, updatedAt: new Date().toISOString() };
     const nextWrite = prev
       .catch(() => {})
-      .then(() => platform.saveWorkspace(uid, snapshot))
+      .then(async () => {
+        if (typeof platform.mutateWorkspaceAtomically === 'function' && !options?.preserveSubscription) {
+          await platform.mutateWorkspaceAtomically(uid, (current, subscriptionDoc) => {
+            // Preserve authoritative active subscription on Firestore unless explicitly overridden
+            const subFromDoc =
+              subscriptionDoc && isCanonicalRecordEntitled(subscriptionDoc as CanonicalSubscriptionRecord)
+                ? toClientSubscription(subscriptionDoc as CanonicalSubscriptionRecord)
+                : null;
+            const currentSub = current?.profile?.subscription;
+            const preservedSub =
+              subFromDoc ||
+              (isSubscriptionActive(snapshot.profile?.subscription)
+                ? snapshot.profile.subscription
+                : isSubscriptionActive(currentSub)
+                  ? currentSub
+                  : snapshot.profile?.subscription || currentSub);
+            const nextState: DatabaseSchema & { updatedAt?: string } = {
+              ...snapshot,
+              profile: {
+                ...(current?.profile || {}),
+                ...(snapshot.profile || {}),
+                userId: uid,
+                subscription: preservedSub,
+              },
+              updatedAt: new Date().toISOString(),
+            };
+            return { state: nextState, result: true };
+          });
+        } else {
+          await platform.saveWorkspace(uid, snapshot);
+        }
+      })
       .catch((err) => {
         console.warn(`[Workspace Firestore Write Warning] user=${uid}:`, (err as Error)?.message);
       });
@@ -2537,8 +2651,8 @@ const writeDB = (data: DatabaseSchema, userId?: string, userEmail?: string) => {
     });
   }
 
-  // 2. Local disk write strictly for non-serverless environments (never rely on /tmp on Vercel)
-  if (!isServerless) {
+  // 2. Local disk write strictly for non-Firestore, non-serverless local dev environments
+  if (!authoritativeMode) {
     const jsonStr = JSON.stringify(data, null, 2);
     try {
       const filePath = getDbFilePath(userId, false, true);
@@ -2555,43 +2669,131 @@ const writeDB = (data: DatabaseSchema, userId?: string, userEmail?: string) => {
   }
 };
 
-const getSessionTokenFromRequest = (req: express.Request): string | undefined => {
+/**
+ * Awaited atomic non-destructive merge of incoming study state into workspaces/{userId}.
+ * Guarantees partial payloads, offline syncs, or empty arrays NEVER overwrite existing study items or subscription status.
+ */
+const writeWorkspaceNonDestructiveAsync = async (
+  userId: string,
+  incoming: Partial<DatabaseSchema>,
+  options: {
+    userEmail?: string;
+    authoritativeSubscription?: UserProfile['subscription'] | null;
+    preserveExistingProfileIdentity?: boolean;
+  } = {}
+): Promise<DatabaseSchema & { updatedAt?: string }> => {
+  const platform = getActivePlatformAdapter();
+  const memKey = `user_${userId}`;
+
+  if (platform.isConfigured && isRealAccountUserId(userId)) {
+    await flushPendingWorkspaceWrite(userId);
+    const merged = await platform.mergeAndSaveWorkspace(userId, incoming, {
+      authoritativeSubscription: options.authoritativeSubscription ?? undefined,
+    });
+    inMemoryDbMap.set(memKey, merged);
+    return merged;
+  }
+
+  if (isProductionRuntime() || isServerless) {
+    throw new Error('PERSISTENT_STORE_NOT_CONFIGURED: Cloud Firestore is required for workspace writes in production.');
+  }
+
+  const currentDb = readDB(userId, options.userEmail);
+  const merged = mergeDatabaseStates(currentDb, incoming as DatabaseSchema);
+  if (options.authoritativeSubscription) {
+    merged.profile.subscription = options.authoritativeSubscription;
+  }
+  writeDB(merged, userId, options.userEmail, { preserveSubscription: Boolean(options.authoritativeSubscription) });
+  return merged;
+};
+
+const getSessionTokenCandidatesFromRequest = (req: express.Request): string[] => {
+  const candidates: string[] = [];
+  const pushUnique = (val?: string) => {
+    const clean = typeof val === 'string' ? val.trim() : '';
+    if (clean && !candidates.includes(clean)) {
+      candidates.push(clean);
+    }
+  };
+
   // 1. From HttpOnly Cookie: study_session=xxx
   const cookieHeader = req.headers.cookie;
   if (cookieHeader) {
     const match = cookieHeader.match(/(?:^|;\s*)study_session=([^;]+)/);
     if (match) {
       try {
-        return decodeURIComponent(match[1].trim());
+        pushUnique(decodeURIComponent(match[1].trim()));
       } catch (e) {
-        return match[1].trim();
+        pushUnique(match[1].trim());
       }
     }
   }
   // 2. From Authorization header: Bearer xxx
   const authHeader = req.headers.authorization;
   if (authHeader && authHeader.startsWith('Bearer ')) {
-    return authHeader.slice(7).trim();
+    pushUnique(authHeader.slice(7));
   }
   // 3. From custom x-session-token header
   const customHeader = req.headers['x-session-token'];
   if (typeof customHeader === 'string' && customHeader) {
-    return customHeader.trim();
+    pushUnique(customHeader);
   }
   // 4. From query param: ?token=xxx
   const queryToken = (req.query?.token || req.query?.sessionToken) as string;
   if (typeof queryToken === 'string' && queryToken) {
-    return queryToken.trim();
+    pushUnique(queryToken);
   }
-  return undefined;
+  return candidates;
 };
 
-// Cryptographic JWT secret from server environment (ephemeral random fallback in dev if unset; never hardcoded)
+const getSessionTokenFromRequest = (req: express.Request): string | undefined => {
+  return getSessionTokenCandidatesFromRequest(req)[0];
+};
+
+// Cryptographic JWT secret from server environment (ephemeral random fallback ONLY outside production; never hardcoded)
 const EPHEMERAL_DEV_JWT_SECRET = crypto.randomBytes(32).toString('hex');
-const JWT_SECRET =
+
+const getConfiguredJwtSecret = (): string =>
   sanitizeEnvVar(process.env.JWT_SECRET) ||
   sanitizeEnvVar(process.env.SESSION_SECRET) ||
-  EPHEMERAL_DEV_JWT_SECRET;
+  '';
+
+const isAuthSecretConfigured = (): boolean => Boolean(getConfiguredJwtSecret());
+
+const getEffectiveJwtSecret = (): string => {
+  const configured = getConfiguredJwtSecret();
+  if (configured) return configured;
+  if (isProductionRuntime()) {
+    throw new Error('AUTH_SECRET_NOT_CONFIGURED: JWT_SECRET (or SESSION_SECRET) is required in production.');
+  }
+  return EPHEMERAL_DEV_JWT_SECRET;
+};
+
+/**
+ * Enforces mandatory Cloud Firestore (FIREBASE_SERVICE_ACCOUNT + FIREBASE_DATABASE_ID)
+ * and JWT_SECRET configuration when running in production (NODE_ENV=production or VERCEL).
+ */
+export function assertProductionStartupConfiguration(): {
+  projectId: string;
+  databaseId: string;
+  authSecretConfigured: boolean;
+} {
+  const firestoreInfo = assertFirestoreProductionConfigured();
+  if (!isAuthSecretConfigured()) {
+    throw new Error(
+      'AUTH_SECRET_NOT_CONFIGURED: JWT_SECRET (or SESSION_SECRET) environment variable is required when running in production.'
+    );
+  }
+  return {
+    projectId: firestoreInfo.projectId,
+    databaseId: firestoreInfo.databaseId,
+    authSecretConfigured: true,
+  };
+}
+
+if (isProductionRuntime() && process.env.STUDYPLANNER_ALLOW_TEST_ADAPTER !== '1') {
+  assertProductionStartupConfiguration();
+}
 
 interface DecodedJwtPayload {
   sub?: string;
@@ -2633,7 +2835,7 @@ const signJwtToken = (
   const b64Header = Buffer.from(JSON.stringify(header)).toString('base64url');
   const b64Payload = Buffer.from(JSON.stringify(fullPayload)).toString('base64url');
   const signature = crypto
-    .createHmac('sha256', JWT_SECRET)
+    .createHmac('sha256', getEffectiveJwtSecret())
     .update(`${b64Header}.${b64Payload}`)
     .digest('base64url');
   return `${b64Header}.${b64Payload}.${signature}`;
@@ -2675,11 +2877,16 @@ const verifyJwtSignature = (token: string): JwtVerificationResult => {
   if (alg === 'HS256') {
     const candidateSecrets = Array.from(
       new Set(
-        [JWT_SECRET, sanitizeEnvVar(process.env.SESSION_SECRET)].filter(
-          (s): s is string => typeof s === 'string' && s.length > 0
-        )
+        [
+          sanitizeEnvVar(process.env.JWT_SECRET),
+          sanitizeEnvVar(process.env.SESSION_SECRET),
+          !isProductionRuntime() ? EPHEMERAL_DEV_JWT_SECRET : '',
+        ].filter((s): s is string => typeof s === 'string' && s.length > 0)
       )
     );
+    if (candidateSecrets.length === 0) {
+      return { valid: false, error: 'Auth secret not configured', code: 'AUTH_SECRET_NOT_CONFIGURED', payload };
+    }
 
     const sigBuf = Buffer.from(signatureB64);
     for (const secret of candidateSecrets) {
@@ -2716,6 +2923,7 @@ interface EffectiveUserResult {
   authenticated: boolean;
   failureReason?: string;
   failureCode?: string;
+  dbUnavailable?: boolean;
   tokenType?: 'jwt' | 'session' | 'fallback_header' | 'guest' | 'default' | 'none';
   extractedUid?: string;
 }
@@ -2885,43 +3093,43 @@ const revokedTokenHashes = new Set<string>();
  * persistent sessions stored in Cloud Firestore, then hydrates the user & workspace.
  */
 const authenticateRequestAsync = async (req: express.Request): Promise<EffectiveUserResult> => {
-  const token = getSessionTokenFromRequest(req);
+  const tokenCandidates = getSessionTokenCandidatesFromRequest(req);
   const platform = getActivePlatformAdapter();
 
-  if (token) {
+  const resolveSingleToken = async (token: string): Promise<EffectiveUserResult> => {
     const tokenHash = hashSessionToken(token);
 
     // 1. Check persistent revocation status in Firestore (survives Vercel cold starts) + local revocation set
     let persistentSession = null;
+    let sessionDbUnavailable = false;
     if (revokedTokenHashes.has(tokenHash)) {
-      const revokedRes: EffectiveUserResult = {
+      return {
         userId: '',
         authenticated: false,
         failureReason: 'Session has been revoked',
         failureCode: 'SESSION_REVOKED',
         tokenType: token.includes('.') ? 'jwt' : 'session',
       };
-      (req as any).userContext = revokedRes;
-      return revokedRes;
     }
     if (platform.isConfigured) {
       try {
         const isRevoked = await platform.isSessionRevoked(tokenHash);
         if (isRevoked) {
-          const revokedRes: EffectiveUserResult = {
+          return {
             userId: '',
             authenticated: false,
             failureReason: 'Session has been revoked',
             failureCode: 'SESSION_REVOKED',
             tokenType: token.includes('.') ? 'jwt' : 'session',
           };
-          (req as any).userContext = revokedRes;
-          return revokedRes;
         }
         persistentSession = await platform.getSessionByTokenHash(tokenHash);
       } catch (err) {
-        console.warn('[Auth] Firestore session lookup warning:', (err as Error)?.message);
+        sessionDbUnavailable = true;
+        console.warn('[Auth] Firestore session lookup failed (temporary outage):', (err as Error)?.message);
       }
+    } else if (isProductionRuntime() || isServerless) {
+      sessionDbUnavailable = true;
     }
 
     // 2. JWT token path (HS256 signed server token or RS256 Firebase ID token)
@@ -2929,6 +3137,17 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
       const jwtResult = verifyJwtSignature(token);
 
       if (jwtResult.valid && jwtResult.payload) {
+        if (sessionDbUnavailable) {
+          return {
+            userId: '',
+            authenticated: false,
+            dbUnavailable: true,
+            failureReason: 'Persistent authentication database temporarily unavailable',
+            failureCode: 'DATABASE_UNAVAILABLE',
+            tokenType: 'jwt',
+          };
+        }
+
         const payloadUid = (
           jwtResult.payload.uid ||
           jwtResult.payload.user_id ||
@@ -2939,15 +3158,25 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
         const payloadEmail = (jwtResult.payload.email || '').trim().toLowerCase();
 
         // Hydrate user record from Firestore (survives Vercel cold starts)
-        const matchedUser = await findUserPersistentAsync({
+        const userLookup = await findUserPersistentDetailedAsync({
           userId: payloadUid,
           email: payloadEmail || undefined,
         });
+        if (userLookup.dbUnavailable) {
+          return {
+            userId: '',
+            authenticated: false,
+            dbUnavailable: true,
+            failureReason: 'Persistent user database temporarily unavailable',
+            failureCode: 'DATABASE_UNAVAILABLE',
+            tokenType: 'jwt',
+          };
+        }
 
-        // If user was not in local users_db.json and Firestore is active, create canonical user doc from verified JWT
-        let finalUser = matchedUser;
+        // If user record doesn't exist yet in Firestore, create canonical user doc from verified JWT
+        let finalUser = userLookup.user;
         if (!finalUser && payloadUid) {
-          finalUser = upsertUser({
+          const createdUser: StoredUserRecord = {
             userId: payloadUid,
             username:
               jwtResult.payload.name ||
@@ -2958,118 +3187,193 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
             emailVerified: true,
             createdAt: new Date().toISOString(),
             updatedAt: new Date().toISOString(),
-          });
+          };
+          if (platform.isConfigured) {
+            try {
+              await platform.saveUser(createdUser);
+              finalUser = createdUser;
+            } catch {
+              return {
+                userId: '',
+                authenticated: false,
+                dbUnavailable: true,
+                failureReason: 'Persistent user database temporarily unavailable',
+                failureCode: 'DATABASE_UNAVAILABLE',
+                tokenType: 'jwt',
+              };
+            }
+          } else {
+            finalUser = upsertUser(createdUser);
+          }
         }
 
         const resolvedUid = finalUser?.userId || payloadUid;
         const resolvedEmail = finalUser?.email || payloadEmail || undefined;
 
-        const okRes: EffectiveUserResult = {
+        return {
           userId: resolvedUid,
           userEmail: resolvedEmail,
           authenticated: true,
           tokenType: 'jwt',
           extractedUid: resolvedUid,
         };
-        (req as any).userContext = okRes;
-        return okRes;
       }
 
       // RS256 Firebase ID Token: verify cryptographically via Firebase Admin Auth
       if (jwtResult.requiresFirebaseVerify) {
+        if (sessionDbUnavailable) {
+          return {
+            userId: '',
+            authenticated: false,
+            dbUnavailable: true,
+            failureReason: 'Persistent authentication database temporarily unavailable',
+            failureCode: 'DATABASE_UNAVAILABLE',
+            tokenType: 'jwt',
+          };
+        }
         const fbVerify = await verifyFirebaseIdTokenWithAdmin(token);
         if (fbVerify.valid && fbVerify.uid) {
-          let fbUser = await findUserPersistentAsync({
+          const fbLookup = await findUserPersistentDetailedAsync({
             userId: fbVerify.uid,
             email: fbVerify.email,
           });
+          if (fbLookup.dbUnavailable) {
+            return {
+              userId: '',
+              authenticated: false,
+              dbUnavailable: true,
+              failureReason: 'Persistent user database temporarily unavailable',
+              failureCode: 'DATABASE_UNAVAILABLE',
+              tokenType: 'jwt',
+            };
+          }
+          let fbUser = fbLookup.user;
           if (!fbUser) {
-            fbUser = upsertUser({
+            const newFbUser: StoredUserRecord = {
               userId: fbVerify.uid,
               username: fbVerify.name || (fbVerify.email ? fbVerify.email.split('@')[0] : 'Student'),
               name: fbVerify.name || (fbVerify.email ? fbVerify.email.split('@')[0] : 'Student'),
               email: fbVerify.email || '',
+              authProvider: 'firebase',
               emailVerified: true,
               createdAt: new Date().toISOString(),
               updatedAt: new Date().toISOString(),
-            });
+            };
+            if (platform.isConfigured) {
+              await platform.saveUser(newFbUser);
+              fbUser = newFbUser;
+            } else {
+              fbUser = upsertUser(newFbUser);
+            }
           }
-          const okFb: EffectiveUserResult = {
+          return {
             userId: fbUser.userId,
             userEmail: fbUser.email || fbVerify.email,
             authenticated: true,
             tokenType: 'jwt',
             extractedUid: fbUser.userId,
           };
-          (req as any).userContext = okFb;
-          return okFb;
         }
-        const badFb: EffectiveUserResult = {
+        return {
           userId: '',
           authenticated: false,
           failureReason: 'Invalid signature',
           failureCode: 'INVALID_SIGNATURE',
           tokenType: 'jwt',
         };
-        (req as any).userContext = badFb;
-        return badFb;
       }
 
-      // If HS256 signature failed due to ephemeral secret rotation across serverless cold starts,
+      // If HS256 signature failed due to ephemeral secret rotation in dev,
       // allow fallback ONLY when the exact token SHA-256 hash matches an active, non-revoked persistent session.
       if (jwtResult.code === 'INVALID_SIGNATURE' && persistentSession && persistentSession.expiresAt > Date.now()) {
         // Fall through to persistent session validation below
       } else {
-        // Invalid/expired HS256 JWT
-        const badJwt: EffectiveUserResult = {
+        return {
           userId: '',
           authenticated: false,
           failureReason: jwtResult.error || 'Invalid signature',
           failureCode: jwtResult.code || 'INVALID_SIGNATURE',
           tokenType: 'jwt',
         };
-        (req as any).userContext = badJwt;
-        return badJwt;
       }
     }
 
-    // 3. Opaque revocable session token (checked in Firestore first, then memory/local)
-    const activeSession = persistentSession || findSessionByToken(token);
+    // 3. Opaque revocable session token (or rotated JWT matched to Firestore session)
+    if (sessionDbUnavailable) {
+      return {
+        userId: '',
+        authenticated: false,
+        dbUnavailable: true,
+        failureReason: 'Persistent session store temporarily unavailable',
+        failureCode: 'DATABASE_UNAVAILABLE',
+        tokenType: 'session',
+      };
+    }
+
+    const activeSession = persistentSession || (!isFirestoreAuthoritativeMode() ? findSessionByToken(token) : undefined);
     if (activeSession) {
-      const matchedUser = await findUserPersistentAsync({
+      const userLookup = await findUserPersistentDetailedAsync({
         userId: activeSession.userId,
         email: activeSession.email || undefined,
       });
+      if (userLookup.dbUnavailable) {
+        return {
+          userId: '',
+          authenticated: false,
+          dbUnavailable: true,
+          failureReason: 'Persistent user store temporarily unavailable',
+          failureCode: 'DATABASE_UNAVAILABLE',
+          tokenType: 'session',
+        };
+      }
+      const matchedUser = userLookup.user;
       const resolvedUid = matchedUser?.userId || activeSession.userId;
       const resolvedEmail = matchedUser?.email || activeSession.email || undefined;
-      const okSess: EffectiveUserResult = {
+      return {
         userId: resolvedUid,
         userEmail: resolvedEmail,
         authenticated: true,
         tokenType: 'session',
         extractedUid: resolvedUid,
       };
-      (req as any).userContext = okSess;
-      return okSess;
     }
 
-    const badSess: EffectiveUserResult = {
+    return {
       userId: '',
       authenticated: false,
       failureReason: 'Session expired or not found',
       failureCode: 'SESSION_NOT_FOUND',
       tokenType: 'session',
     };
-    (req as any).userContext = badSess;
-    return badSess;
+  };
+
+  if (tokenCandidates.length > 0) {
+    let lastFailure: EffectiveUserResult | null = null;
+    for (const candidate of tokenCandidates) {
+      const attempt = await resolveSingleToken(candidate);
+      if (attempt.dbUnavailable) {
+        (req as any).userContext = attempt;
+        return attempt;
+      }
+      if (attempt.authenticated) {
+        (req as any).resolvedSessionToken = candidate;
+        (req as any).userContext = attempt;
+        return attempt;
+      }
+      lastFailure = attempt;
+    }
+    if (lastFailure) {
+      (req as any).userContext = lastFailure;
+      return lastFailure;
+    }
   }
 
   // Fallback to strict non-spoofable sync resolution (device-isolated guest only, rejects registered x-user-id headers)
   return getEffectiveUser(req);
 };
 
-// Authoritative subscription check helper: Checks Firestore-hydrated entitlement first, then ledger-backed identity
-function checkUserHasActiveSubscription(req: express.Request, _db?: DatabaseSchema): boolean {
+// Authoritative subscription check helper: Checks Firestore-hydrated entitlement first
+function checkUserHasActiveSubscription(req: express.Request, db?: DatabaseSchema): boolean {
   try {
     const { userId, userEmail } = getEffectiveUser(req);
 
@@ -3079,8 +3383,12 @@ function checkUserHasActiveSubscription(req: express.Request, _db?: DatabaseSche
     }
 
     const hydrated = (req as any).authoritativeSubscription;
-    if (hydrated && hydrated.verified) {
+    if (hydrated && hydrated.verified && !hydrated.unavailable) {
       return Boolean(hydrated.hasActiveSubscription && isSubscriptionActive(hydrated.subscription));
+    }
+
+    if (isFirestoreAuthoritativeMode()) {
+      return Boolean(db?.profile?.subscription && isSubscriptionActive(db.profile.subscription));
     }
 
     const activeEntry = getActiveSubscriptionFromLedger(userId, userEmail);
@@ -3132,7 +3440,8 @@ app.use(
   express.json({
     limit: '50mb',
     verify: (req: any, _res, buf) => {
-      // Preserve exact raw bytes for HMAC-SHA256 webhook signature verification (Razorpay / PayPal)
+      // Preserve exact raw bytes/Buffer for webhook signature verification (Razorpay / PayPal)
+      req.rawBodyBuffer = buf;
       req.rawBody = buf.toString('utf8');
     },
   })
@@ -3147,6 +3456,7 @@ app.use('/api', (req, res, next) => {
 
 const isPublicApiPath = (reqPath: string): boolean => {
   const cleanPath = reqPath.split('?')[0].replace(/\/+$/, '');
+  if (cleanPath === '/api/health') return true;
   if (cleanPath.startsWith('/api/auth')) return true;
   if (cleanPath.startsWith('/api/subscription/')) return true;
   if (cleanPath === '/api/webhooks/paypal') return true;
@@ -3202,6 +3512,7 @@ app.use('/api', async (req, res, next) => {
     if (
       fullPath.startsWith('/api/subscription/') &&
       fullPath !== '/api/subscription/config' &&
+      fullPath !== '/api/subscription/paypal-config' &&
       fullPath !== '/api/subscription/detect-country'
     ) {
       if (!passesCsrfCheck(req)) {
@@ -3211,10 +3522,15 @@ app.use('/api', async (req, res, next) => {
         });
       }
       const ctx = await authenticateRequestAsync(req);
-      if (ctx.authenticated && isRealAccountUserId(ctx.userId)) {
+      if (ctx.dbUnavailable) {
+        (req as any).userContext = ctx;
+      } else if (ctx.authenticated && isRealAccountUserId(ctx.userId)) {
         (req as any).user = ctx;
         (req as any).userContext = ctx;
-        await hydrateWorkspaceFromFirestoreAsync(ctx.userId, ctx.userEmail);
+        const hydration = await hydrateWorkspaceFromFirestoreAsync(ctx.userId, ctx.userEmail);
+        if (hydration.unavailable) {
+          (req as any).workspaceUnavailable = true;
+        }
         // Ensure any queued Firestore workspace write finishes BEFORE Vercel serverless freezes the response
         const rawEnd = res.end.bind(res);
         (res as any).end = (...args: any[]) => {
@@ -3260,6 +3576,14 @@ app.use('/api', async (req, res, next) => {
   const hasAuthHeader = Boolean(req.headers.authorization);
   const hasSessionCookie = Boolean(req.headers.cookie && req.headers.cookie.includes('study_session='));
   const hasCustomTokenHeader = Boolean(req.headers['x-session-token']);
+
+  if (userContext.dbUnavailable) {
+    return res.status(503).json({
+      error: 'DATABASE_UNAVAILABLE',
+      unavailable: true,
+      message: 'Cloud Firestore is temporarily unavailable. Your study data and cached subscription remain safely preserved.',
+    });
+  }
 
   if (!userContext.authenticated || !userContext.userId) {
     const reason = userContext.failureReason || 'Token missing';
@@ -3315,7 +3639,14 @@ app.use('/api', async (req, res, next) => {
 
   // Hydrate persistent Firestore workspace + authoritative subscription onto request so cold starts never lose study data or Pro status
   if (isRealAccountUserId(userContext.userId)) {
-    await hydrateWorkspaceFromFirestoreAsync(userContext.userId, userContext.userEmail);
+    const hydration = await hydrateWorkspaceFromFirestoreAsync(userContext.userId, userContext.userEmail);
+    if (hydration.unavailable) {
+      return res.status(503).json({
+        error: 'DATABASE_UNAVAILABLE',
+        unavailable: true,
+        message: 'Cloud Firestore is temporarily unavailable. Your cached workspace and subscription remain intact.',
+      });
+    }
     if (getPersistentStoreStatus().configured) {
       try {
         (req as any).authoritativeSubscription = await resolveAuthoritativeSubscriptionAsync(
@@ -3324,7 +3655,7 @@ app.use('/api', async (req, res, next) => {
           'US'
         );
       } catch {
-        // Non-fatal: downstream routes handle temporary unavailability gracefully
+        // Non-fatal: downstream routes handle temporary unavailability without downgrading
       }
     }
 
@@ -3347,32 +3678,92 @@ app.use('/api', async (req, res, next) => {
   }
 });
 
+// Persistent Storage & Auth Health Endpoint (Zero Secret Exposure)
+app.get('/api/health', async (_req, res) => {
+  const platform = getActivePlatformAdapter();
+  const persistentStatus = getPersistentStoreStatus();
+  const objectStorage = getStorageCapabilityStatus();
+  const authSecretConfigured = isAuthSecretConfigured();
+  const persistentStoreConfigured = Boolean(platform.isConfigured && persistentStatus.configured);
+  let firestoreReachable = false;
+  let unavailable = false;
+
+  if (persistentStoreConfigured) {
+    try {
+      await Promise.race([
+        platform.getUserById('__health_probe__'),
+        new Promise<null>((_, reject) => setTimeout(() => reject(new Error('FIRESTORE_HEALTH_TIMEOUT')), 3000)),
+      ]);
+      firestoreReachable = true;
+    } catch {
+      firestoreReachable = false;
+      unavailable = true;
+    }
+  } else if (isProductionRuntime() || isServerless) {
+    unavailable = true;
+  }
+
+  const healthy =
+    persistentStoreConfigured &&
+    authSecretConfigured &&
+    firestoreReachable;
+
+  const statusCode = unavailable || (isProductionRuntime() && !healthy) ? 503 : 200;
+  return res.status(statusCode).json({
+    ok: healthy,
+    status: healthy ? 'healthy' : unavailable ? 'unavailable' : 'degraded',
+    persistentStoreConfigured,
+    authSecretConfigured,
+    firestoreReachable,
+    unavailable,
+    ephemeralFallbackDisabled: isFirestoreAuthoritativeMode(),
+    storageMode: isFirestoreAuthoritativeMode() ? 'firestore' : 'local_dev',
+    databaseId: persistentStatus.databaseId || getPlatformDatabaseId(),
+    objectStorageProvider: objectStorage.provider,
+  });
+});
+
 // API Routes
 // 1. Get entire state (Requires authentication)
 app.get('/api/state', async (req, res) => {
   try {
     const userContext = getEffectiveUser(req);
+    if (userContext.dbUnavailable || (req as any).workspaceUnavailable) {
+      return res.status(503).json({
+        error: 'DATABASE_UNAVAILABLE',
+        unavailable: true,
+        message: 'Cloud Firestore is temporarily unavailable. Your cached study data remains safe.',
+      });
+    }
     if (!userContext.authenticated || !userContext.userId) {
       return res.status(401).json({
         error: 'UNAUTHORIZED',
         message: 'Authentication required. Please log in to access your Study Planner.',
       });
     }
-    const db = readDB(userContext.userId, userContext.userEmail);
+    const db = readDB(userContext.userId, userContext.userEmail, req);
     const authSub =
       (req as any).authoritativeSubscription ||
-      (await resolveAuthoritativeSubscriptionAsync(userContext.userId, userContext.userEmail, db.profile?.subscription?.billingCountry || 'US'));
-    if (authSub && authSub.verified) {
+      (await resolveAuthoritativeSubscriptionAsync(
+        userContext.userId,
+        userContext.userEmail,
+        db.profile?.subscription?.billingCountry || 'US'
+      ));
+    if (authSub && authSub.verified && !authSub.unavailable) {
       db.profile.subscription = authSub.subscription;
     }
     res.json(db);
   } catch (error) {
-    res.status(500).json({ error: 'Failed to read database state' });
+    res.status(503).json({
+      error: 'DATABASE_UNAVAILABLE',
+      unavailable: true,
+      message: 'Failed to read persistent workspace state. Cached local data will be preserved.',
+    });
   }
 });
 
-// 1a. Safe non-destructive client-server state synchronization
-app.post('/api/state/sync', (req, res) => {
+// 1a. Safe non-destructive client-server state synchronization (transactional merge inside Cloud Firestore)
+app.post('/api/state/sync', async (req, res) => {
   try {
     const userContext = getEffectiveUser(req);
     if (!userContext.authenticated || !userContext.userId) {
@@ -3381,21 +3772,33 @@ app.post('/api/state/sync', (req, res) => {
         message: 'Authentication required. Please log in to sync your Study Planner.',
       });
     }
-    const clientState = req.body?.state as DatabaseSchema;
-    if (!clientState) {
+    const clientState = req.body?.state as Partial<DatabaseSchema>;
+    if (!clientState || typeof clientState !== 'object') {
       return res.status(400).json({ error: 'State payload is required' });
     }
-    const currentDb = readDB(userContext.userId, userContext.userEmail);
-    const merged = mergeDatabaseStates(currentDb, clientState);
-    writeDB(merged, userContext.userId, userContext.userEmail);
+    const authSub =
+      (req as any).authoritativeSubscription ||
+      (await resolveAuthoritativeSubscriptionAsync(
+        userContext.userId,
+        userContext.userEmail,
+        clientState.profile?.subscription?.billingCountry || 'US'
+      ));
+    const merged = await writeWorkspaceNonDestructiveAsync(userContext.userId, clientState, {
+      userEmail: userContext.userEmail,
+      authoritativeSubscription: authSub && authSub.verified && !authSub.unavailable ? authSub.subscription : undefined,
+    });
     res.json(merged);
   } catch (error) {
     console.error('Failed to sync state:', error);
-    res.status(500).json({ error: 'Failed to sync database state' });
+    res.status(503).json({
+      error: 'DATABASE_UNAVAILABLE',
+      unavailable: true,
+      message: 'Failed to persist study state safely. Local cache remains preserved.',
+    });
   }
 });
 
-app.put('/api/state', (req, res) => {
+app.put('/api/state', async (req, res) => {
   try {
     const userContext = getEffectiveUser(req);
     if (!userContext.authenticated || !userContext.userId) {
@@ -3404,52 +3807,89 @@ app.put('/api/state', (req, res) => {
         message: 'Authentication required. Please log in to update your Study Planner.',
       });
     }
-    const clientState = (req.body?.state || req.body) as DatabaseSchema;
-    if (!clientState) {
+    const clientState = (req.body?.state || req.body) as Partial<DatabaseSchema>;
+    if (!clientState || typeof clientState !== 'object') {
       return res.status(400).json({ error: 'State payload is required' });
     }
-    const currentDb = readDB(userContext.userId, userContext.userEmail);
-    const merged = mergeDatabaseStates(currentDb, clientState);
-    writeDB(merged, userContext.userId, userContext.userEmail);
+    const authSub =
+      (req as any).authoritativeSubscription ||
+      (await resolveAuthoritativeSubscriptionAsync(
+        userContext.userId,
+        userContext.userEmail,
+        clientState.profile?.subscription?.billingCountry || 'US'
+      ));
+    const merged = await writeWorkspaceNonDestructiveAsync(userContext.userId, clientState, {
+      userEmail: userContext.userEmail,
+      authoritativeSubscription: authSub && authSub.verified && !authSub.unavailable ? authSub.subscription : undefined,
+    });
     res.json(merged);
   } catch (error) {
     console.error('Failed to update state:', error);
-    res.status(500).json({ error: 'Failed to update database state' });
+    res.status(503).json({
+      error: 'DATABASE_UNAVAILABLE',
+      unavailable: true,
+      message: 'Failed to update persistent study state. Local cache remains preserved.',
+    });
   }
 });
 
-  // 2. Update user profile (subscription & identity fields are strictly server-controlled)
-  app.put('/api/profile', (req, res) => {
+  // 2. Update user profile (atomic transaction: subscription, study collections & identity stay intact)
+  app.put('/api/profile', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
       const {
         subscription: _ignoredSub,
         userId: _ignoredUserId,
         id: _ignoredId,
         ...safeProfileUpdates
       } = req.body || {};
+
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const updatedProfile = await platform.mutateWorkspaceAtomically(userId, (current, subscriptionDoc) => {
+          const authSub =
+            subscriptionDoc && isCanonicalRecordEntitled(subscriptionDoc as CanonicalSubscriptionRecord)
+              ? toClientSubscription(subscriptionDoc as CanonicalSubscriptionRecord)
+              : current.profile?.subscription;
+          const nextProfile = {
+            ...current.profile,
+            ...safeProfileUpdates,
+            userId,
+            subscription: authSub,
+          };
+          const nextState = {
+            ...current,
+            profile: nextProfile,
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: nextProfile };
+        });
+        return res.json(updatedProfile);
+      }
+
+      const db = readDB(userId, userEmail, req);
       db.profile = { ...db.profile, ...safeProfileUpdates };
       writeDB(db, userId, userEmail);
       res.json(db.profile);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to update profile' });
+      res.status(503).json({
+        error: 'DATABASE_UNAVAILABLE',
+        unavailable: true,
+        message: 'Failed to update profile safely.',
+      });
     }
   });
 
-  // 3. Courses CRUD with permanent User ID extraction, ownership mapping, and limit checks
+  // 3. Courses CRUD with permanent User ID extraction, ownership mapping, and atomic Firestore writes
   app.get('/api/courses', (req, res) => {
     try {
       const userContext: EffectiveUserResult = (req as any).user || (req as any).userContext || getEffectiveUser(req);
-      let permanentUser: StoredUserRecord | undefined;
-      if (userContext.userId) permanentUser = findUserById(userContext.userId);
-      if (!permanentUser && userContext.userEmail) permanentUser = findUserByEmail(userContext.userEmail);
-      if (!permanentUser && userContext.extractedUid) permanentUser = findUserById(userContext.extractedUid) || findUserByUsername(userContext.extractedUid);
+      const effectiveUserId = userContext.userId || 'default';
+      const effectiveUserEmail = userContext.userEmail || undefined;
 
-      const effectiveUserId = permanentUser ? permanentUser.userId : (userContext.userId || 'default');
-      const effectiveUserEmail = permanentUser ? permanentUser.email : (userContext.userEmail || undefined);
-
-      const db = readDB(effectiveUserId, effectiveUserEmail);
+      const db = readDB(effectiveUserId, effectiveUserEmail, req);
       res.json(db.courses || []);
     } catch (error) {
       console.error('[Get Courses 500] Error reading courses:', error);
@@ -3457,41 +3897,73 @@ app.put('/api/state', (req, res) => {
     }
   });
 
-  app.post('/api/courses', (req, res) => {
+  app.post('/api/courses', async (req, res) => {
     try {
-      // 1. Extract verified user context from authentication middleware or request
       const userContext: EffectiveUserResult = (req as any).user || (req as any).userContext || getEffectiveUser(req);
+      const effectiveUserId = userContext.userId || 'default';
+      const effectiveUserEmail = userContext.userEmail || undefined;
 
-      // 2. Resolve permanent User ID from authenticated session or guest context
-      let permanentUser: StoredUserRecord | undefined;
-      if (userContext.userId) permanentUser = findUserById(userContext.userId);
-      if (!permanentUser && userContext.userEmail) permanentUser = findUserByEmail(userContext.userEmail);
-      if (!permanentUser && userContext.extractedUid) permanentUser = findUserById(userContext.extractedUid) || findUserByUsername(userContext.extractedUid);
-
-      const effectiveUserId = permanentUser ? permanentUser.userId : (userContext.userId || 'default');
-      const effectiveUserEmail = permanentUser ? permanentUser.email : (userContext.userEmail || undefined);
-
-      // 3. Load user-isolated database state
-      const db = readDB(effectiveUserId, effectiveUserEmail);
-      if (!db.courses) db.courses = [];
-
-      // 4. Validate input data
       const rawName = (req.body.name || '').trim();
       if (!rawName) {
         return res.status(400).json({ error: 'Name is required' });
       }
-
-      // Check if duplicate course name already exists - idempotent return
       const normalizedNew = rawName.toLowerCase();
+
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(effectiveUserId)) {
+        await flushPendingWorkspaceWrite(effectiveUserId);
+        const txResult = await platform.mutateWorkspaceAtomically(effectiveUserId, (current, subscriptionDoc) => {
+          const existingCourse = (current.courses || []).find(
+            (c) => c.name.trim().toLowerCase() === normalizedNew
+          );
+          if (existingCourse) {
+            return { state: current, result: { status: 200, body: existingCourse }, skipWrite: true };
+          }
+          const isPro =
+            checkUserHasActiveSubscription(req, current) ||
+            Boolean(subscriptionDoc && isCanonicalRecordEntitled(subscriptionDoc as CanonicalSubscriptionRecord));
+          if (!isPro && (current.courses || []).length >= FREE_PLAN_LIMITS.courses) {
+            return {
+              state: current,
+              result: {
+                status: 403,
+                body: {
+                  error: 'LIMIT_REACHED',
+                  message: 'You have reached the free plan limit of 5 courses. Upgrade to Premium for unlimited access.',
+                },
+              },
+              skipWrite: true,
+            };
+          }
+          const newCourse: Course = {
+            id: 'c_' + crypto.randomUUID().slice(0, 8),
+            name: rawName,
+            color: req.body.color || '#3b82f6',
+            code: (req.body.code || '').trim(),
+            userId: effectiveUserId,
+            createdAt: new Date().toISOString(),
+            updatedAt: new Date().toISOString(),
+          };
+          const nextState = {
+            ...current,
+            courses: [...(current.courses || []), newCourse],
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${effectiveUserId}`, nextState);
+          return { state: nextState, result: { status: 200, body: newCourse } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
+
+      const db = readDB(effectiveUserId, effectiveUserEmail, req);
+      if (!db.courses) db.courses = [];
+
       const existingCourse = db.courses.find((c) => c.name.trim().toLowerCase() === normalizedNew);
       if (existingCourse) {
         return res.status(200).json(existingCourse);
       }
 
-      // 5. Authoritative subscription check for permanent User ID
       const isPro = checkUserHasActiveSubscription(req, db);
-
-      // Free plan limit check: Premium users have unlimited courses; free plan allows 5
       if (!isPro && db.courses.length >= FREE_PLAN_LIMITS.courses) {
         return res.status(403).json({
           error: 'LIMIT_REACHED',
@@ -3499,7 +3971,6 @@ app.put('/api/state', (req, res) => {
         });
       }
 
-      // 6. Create new course explicitly mapped to the User ID
       const newCourse: Course = {
         id: 'c_' + crypto.randomUUID().slice(0, 8),
         name: rawName,
@@ -3510,33 +3981,66 @@ app.put('/api/state', (req, res) => {
         updatedAt: new Date().toISOString(),
       };
 
-      // 7. Persist to user's isolated database
       db.courses.push(newCourse);
       writeDB(db, effectiveUserId, effectiveUserEmail);
-
-      console.log(
-        `[Add Subject 200] ✅ Successfully added subject "${rawName}" (${newCourse.id}) for User ID "${effectiveUserId}" (${effectiveUserEmail || 'no-email'}) | Premium: ${isPro}`
-      );
-
       res.status(200).json(newCourse);
     } catch (error: any) {
       console.error('[Add Subject 500] Error creating course:', error);
-      res.status(500).json({ error: 'Failed to create course', message: error.message });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: error.message });
     }
   });
 
-  app.put('/api/courses/:id', (req, res) => {
+  app.put('/api/courses/:id', async (req, res) => {
     try {
       const userContext: EffectiveUserResult = (req as any).user || (req as any).userContext || getEffectiveUser(req);
-      let permanentUser: StoredUserRecord | undefined;
-      if (userContext.userId) permanentUser = findUserById(userContext.userId);
-      if (!permanentUser && userContext.userEmail) permanentUser = findUserByEmail(userContext.userEmail);
-      if (!permanentUser && userContext.extractedUid) permanentUser = findUserById(userContext.extractedUid) || findUserByUsername(userContext.extractedUid);
+      const effectiveUserId = userContext.userId || 'default';
+      const effectiveUserEmail = userContext.userEmail || undefined;
 
-      const effectiveUserId = permanentUser ? permanentUser.userId : (userContext.userId || 'default');
-      const effectiveUserEmail = permanentUser ? permanentUser.email : (userContext.userEmail || undefined);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(effectiveUserId)) {
+        await flushPendingWorkspaceWrite(effectiveUserId);
+        const txResult = await platform.mutateWorkspaceAtomically(effectiveUserId, (current) => {
+          const courses = [...(current.courses || [])];
+          const index = courses.findIndex((c) => c.id === req.params.id);
+          if (index === -1) {
+            return { state: current, result: { status: 404, body: { error: 'Course not found' } }, skipWrite: true };
+          }
+          const updates = { ...(req.body || {}) };
+          if (updates.name) {
+            const rawName = updates.name.trim();
+            const normalizedNew = rawName.toLowerCase();
+            const isDuplicate = courses.some(
+              (c) => c.id !== req.params.id && c.name.trim().toLowerCase() === normalizedNew
+            );
+            if (isDuplicate) {
+              return {
+                state: current,
+                result: {
+                  status: 400,
+                  body: {
+                    error: 'DUPLICATE_NAME',
+                    message: `A subject with the name "${rawName}" already exists.`,
+                  },
+                },
+                skipWrite: true,
+              };
+            }
+            updates.name = rawName;
+          }
+          courses[index] = {
+            ...courses[index],
+            ...updates,
+            userId: effectiveUserId,
+            updatedAt: new Date().toISOString(),
+          };
+          const nextState = { ...current, courses, updatedAt: new Date().toISOString() };
+          inMemoryDbMap.set(`user_${effectiveUserId}`, nextState);
+          return { state: nextState, result: { status: 200, body: courses[index] } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
 
-      const db = readDB(effectiveUserId, effectiveUserEmail);
+      const db = readDB(effectiveUserId, effectiveUserEmail, req);
       if (!db.courses) db.courses = [];
       const index = db.courses.findIndex((c) => c.id === req.params.id);
       if (index === -1) return res.status(404).json({ error: 'Course not found' });
@@ -3566,29 +4070,39 @@ app.put('/api/state', (req, res) => {
       res.json(db.courses[index]);
     } catch (error) {
       console.error('[Update Subject 500] Error updating course:', error);
-      res.status(500).json({ error: 'Failed to update course' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true });
     }
   });
 
-  app.delete('/api/courses/:id', (req, res) => {
+  app.delete('/api/courses/:id', async (req, res) => {
     try {
       const userContext: EffectiveUserResult = (req as any).user || (req as any).userContext || getEffectiveUser(req);
-      let permanentUser: StoredUserRecord | undefined;
-      if (userContext.userId) permanentUser = findUserById(userContext.userId);
-      if (!permanentUser && userContext.userEmail) permanentUser = findUserByEmail(userContext.userEmail);
-      if (!permanentUser && userContext.extractedUid) permanentUser = findUserById(userContext.extractedUid) || findUserByUsername(userContext.extractedUid);
+      const effectiveUserId = userContext.userId || 'default';
+      const effectiveUserEmail = userContext.userEmail || undefined;
 
-      const effectiveUserId = permanentUser ? permanentUser.userId : (userContext.userId || 'default');
-      const effectiveUserEmail = permanentUser ? permanentUser.email : (userContext.userEmail || undefined);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(effectiveUserId)) {
+        await flushPendingWorkspaceWrite(effectiveUserId);
+        await platform.mutateWorkspaceAtomically(effectiveUserId, (current) => {
+          const nextState = {
+            ...current,
+            courses: (current.courses || []).filter((c) => c.id !== req.params.id),
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${effectiveUserId}`, nextState);
+          return { state: nextState, result: true };
+        });
+        return res.json({ success: true });
+      }
 
-      const db = readDB(effectiveUserId, effectiveUserEmail);
+      const db = readDB(effectiveUserId, effectiveUserEmail, req);
       if (!db.courses) db.courses = [];
       db.courses = db.courses.filter((c) => c.id !== req.params.id);
       writeDB(db, effectiveUserId, effectiveUserEmail);
       res.json({ success: true });
     } catch (error) {
       console.error('[Delete Subject 500] Error deleting course:', error);
-      res.status(500).json({ error: 'Failed to delete course' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true });
     }
   });
 
@@ -5924,10 +6438,10 @@ Format cleanly in Markdown with bullet points:
   });
 
   // 8b. Mobile Companion Pairing & Cross-Device Sync Endpoints
-  app.post('/api/mobile-companion/create-pairing-session', (req, res) => {
+  app.post('/api/mobile-companion/create-pairing-session', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const db = readDB(userId, userEmail, req);
       const isPro = checkUserHasActiveSubscription(req, db);
       if (!isPro) {
         return res.status(403).json({
@@ -5937,16 +6451,29 @@ Format cleanly in Markdown with bullet points:
       }
 
       const token = 'pair_' + crypto.randomUUID();
-      const expiresAt = Date.now() + 5 * 60 * 1000; // 5 minutes expiration
-
-      pairingSessions.set(token, {
+      const createdAt = Date.now();
+      const expiresAt = createdAt + 5 * 60 * 1000; // 5 minutes expiration
+      const record: PersistentPairingSessionRecord = {
         token,
         userId,
         userEmail,
-        createdAt: Date.now(),
+        createdAt,
         expiresAt,
         status: 'pending',
-      });
+      };
+
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured) {
+        await platform.savePairingSession(record);
+      } else if (isProductionRuntime() || isServerless) {
+        return res.status(503).json({
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Persistent database is required for mobile pairing.',
+        });
+      } else {
+        pairingSessions.set(token, record);
+      }
 
       res.json({
         success: true,
@@ -5955,20 +6482,34 @@ Format cleanly in Markdown with bullet points:
         expiresInSeconds: 300,
       });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to create mobile pairing session' });
+      res.status(503).json({
+        error: 'DATABASE_UNAVAILABLE',
+        unavailable: true,
+        message: 'Failed to create mobile pairing session',
+      });
     }
   });
 
-  app.get('/api/mobile-companion/session-status', (req, res) => {
+  app.get('/api/mobile-companion/session-status', async (req, res) => {
     try {
       const token = (req.query.token as string) || '';
-      if (!token || !pairingSessions.has(token)) {
+      if (!token) {
+        return res.json({ status: 'expired', message: 'Session expired or not found' });
+      }
+      const platform = getActivePlatformAdapter();
+      const session = platform.isConfigured
+        ? await platform.getPairingSession(token)
+        : (!isFirestoreAuthoritativeMode() ? pairingSessions.get(token) || null : null);
+
+      if (!session) {
         return res.json({ status: 'expired', message: 'Session expired or not found' });
       }
 
-      const session = pairingSessions.get(token)!;
       if (Date.now() > session.expiresAt && session.status === 'pending') {
         session.status = 'expired';
+        if (platform.isConfigured) {
+          await platform.savePairingSession(session).catch(() => {});
+        }
       }
 
       res.json({
@@ -5977,27 +6518,42 @@ Format cleanly in Markdown with bullet points:
         pairedAt: session.pairedAt || null,
       });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to check session status' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to check session status' });
     }
   });
 
-  app.post('/api/mobile-companion/cancel-pairing-session', (req, res) => {
+  app.post('/api/mobile-companion/cancel-pairing-session', async (req, res) => {
     try {
       const { token } = req.body || {};
-      if (token && pairingSessions.has(token)) {
-        const session = pairingSessions.get(token)!;
-        session.status = 'cancelled';
+      if (token) {
+        const platform = getActivePlatformAdapter();
+        if (platform.isConfigured) {
+          const session = await platform.getPairingSession(token);
+          if (session) {
+            await platform.savePairingSession({ ...session, status: 'cancelled' });
+          }
+        } else if (!isFirestoreAuthoritativeMode() && pairingSessions.has(token)) {
+          const session = pairingSessions.get(token)!;
+          session.status = 'cancelled';
+        }
       }
       res.json({ success: true });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to cancel pairing session' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to cancel pairing session' });
     }
   });
 
-  app.get('/api/mobile-companion/verify-pairing-token', (req, res) => {
+  app.get('/api/mobile-companion/verify-pairing-token', async (req, res) => {
     try {
       const token = (req.query.token as string) || '';
-      if (!token || !pairingSessions.has(token)) {
+      const platform = getActivePlatformAdapter();
+      const session = token
+        ? (platform.isConfigured
+            ? await platform.getPairingSession(token)
+            : (!isFirestoreAuthoritativeMode() ? pairingSessions.get(token) || null : null))
+        : null;
+
+      if (!session) {
         return res.json({
           valid: false,
           reason: 'INVALID_OR_EXPIRED',
@@ -6005,9 +6561,16 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
-      const session = pairingSessions.get(token)!;
-      const db = readDB(session.userId, session.userEmail);
-      const isPro = checkUserHasActiveSubscription(req, db);
+      const authSub = await resolveAuthoritativeSubscriptionAsync(session.userId, session.userEmail, 'US');
+      if (authSub.unavailable) {
+        return res.status(503).json({
+          valid: false,
+          unavailable: true,
+          reason: 'DATABASE_UNAVAILABLE',
+          message: 'Persistent subscription storage is temporarily unavailable.',
+        });
+      }
+      const isPro = authSub.hasActiveSubscription && isSubscriptionActive(authSub.subscription);
 
       if (!isPro) {
         return res.json({
@@ -6032,23 +6595,36 @@ Format cleanly in Markdown with bullet points:
         expiresAt: session.expiresAt,
       });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to verify pairing token' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to verify pairing token' });
     }
   });
 
-  app.post('/api/mobile-companion/confirm-pairing', (req, res) => {
+  app.post('/api/mobile-companion/confirm-pairing', async (req, res) => {
     try {
       const { token, deviceName } = req.body || {};
-      if (!token || !pairingSessions.has(token)) {
+      const platform = getActivePlatformAdapter();
+      const session = token
+        ? (platform.isConfigured
+            ? await platform.getPairingSession(token)
+            : (!isFirestoreAuthoritativeMode() ? pairingSessions.get(token) || null : null))
+        : null;
+
+      if (!session || !session.userId) {
         return res.status(400).json({
           error: 'INVALID_TOKEN',
           message: 'This connection code is no longer valid or has expired.',
         });
       }
 
-      const session = pairingSessions.get(token)!;
-      const db = readDB(session.userId, session.userEmail);
-      const isPro = checkUserHasActiveSubscription(req, db);
+      const authSub = await resolveAuthoritativeSubscriptionAsync(session.userId, session.userEmail, 'US');
+      if (authSub.unavailable) {
+        return res.status(503).json({
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Persistent storage is temporarily unavailable.',
+        });
+      }
+      const isPro = authSub.hasActiveSubscription && isSubscriptionActive(authSub.subscription);
 
       if (!isPro) {
         return res.status(403).json({
@@ -6064,24 +6640,60 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
+      const hydration = await hydrateWorkspaceFromFirestoreAsync(session.userId, session.userEmail);
+      if (hydration.unavailable) {
+        return res.status(503).json({
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Cloud Firestore is temporarily unavailable.',
+        });
+      }
+
       const deviceToken = 'dev_tok_' + crypto.randomUUID();
       const nowIso = new Date().toISOString();
-
-      session.status = 'paired';
-      session.deviceName = deviceName || 'Mobile Phone';
-      session.pairedAt = nowIso;
-      session.deviceToken = deviceToken;
-
-      db.profile.mobileDevice = {
+      const mobileDeviceInfo = {
         id: 'dev_' + crypto.randomUUID().slice(0, 8),
         name: deviceName || 'Mobile Phone',
         pairedAt: nowIso,
         lastSyncedAt: nowIso,
-        status: 'connected',
+        status: 'connected' as const,
         deviceToken,
       };
 
-      writeDB(db, session.userId, session.userEmail);
+      const updatedSession: PersistentPairingSessionRecord = {
+        ...session,
+        status: 'paired',
+        deviceName: mobileDeviceInfo.name,
+        pairedAt: nowIso,
+        deviceToken,
+      };
+      if (platform.isConfigured) {
+        await platform.savePairingSession(updatedSession);
+      } else {
+        pairingSessions.set(token, updatedSession);
+      }
+
+      let db: DatabaseSchema;
+      if (platform.isConfigured && isRealAccountUserId(session.userId)) {
+        db = await platform.mutateWorkspaceAtomically(session.userId, (current) => {
+          const nextState: DatabaseSchema & { updatedAt?: string } = {
+            ...current,
+            profile: {
+              ...current.profile,
+              subscription: authSub.subscription,
+              mobileDevice: mobileDeviceInfo,
+            },
+            updatedAt: nowIso,
+          };
+          inMemoryDbMap.set(`user_${session.userId}`, nextState);
+          return { state: nextState, result: nextState };
+        });
+      } else {
+        db = readDB(session.userId, session.userEmail);
+        db.profile.subscription = authSub.subscription;
+        db.profile.mobileDevice = mobileDeviceInfo;
+        writeDB(db, session.userId, session.userEmail, { preserveSubscription: true });
+      }
 
       res.json({
         success: true,
@@ -6090,27 +6702,62 @@ Format cleanly in Markdown with bullet points:
         state: db,
       });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to confirm mobile pairing' });
+      res.status(503).json({
+        error: 'DATABASE_UNAVAILABLE',
+        unavailable: true,
+        message: 'Failed to confirm mobile pairing',
+      });
     }
   });
 
-  app.post('/api/mobile-companion/disconnect-device', (req, res) => {
+  app.post('/api/mobile-companion/disconnect-device', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
-      db.profile.mobileDevice = null;
-      writeDB(db, userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        await platform.mutateWorkspaceAtomically(userId, (current) => {
+          const nextState = {
+            ...current,
+            profile: {
+              ...current.profile,
+              mobileDevice: null,
+            },
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: true };
+        });
+      } else {
+        const db = readDB(userId, userEmail, req);
+        db.profile.mobileDevice = null;
+        writeDB(db, userId, userEmail);
+      }
       res.json({ success: true, message: 'Mobile device disconnected successfully.' });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to disconnect mobile device' });
+      res.status(503).json({
+        error: 'DATABASE_UNAVAILABLE',
+        unavailable: true,
+        message: 'Failed to disconnect mobile device',
+      });
     }
   });
 
-  app.post('/api/mobile-companion/sync', (req, res) => {
+  app.post('/api/mobile-companion/sync', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
-      const isPro = checkUserHasActiveSubscription(req, db);
+      const currentDb = readDB(userId, userEmail, req);
+      const authSub =
+        (req as any).authoritativeSubscription ||
+        (await resolveAuthoritativeSubscriptionAsync(userId, userEmail, 'US'));
+      if (authSub.unavailable) {
+        return res.status(503).json({
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Persistent subscription storage is temporarily unavailable.',
+        });
+      }
+      const isPro = checkUserHasActiveSubscription(req, currentDb) || authSub.hasActiveSubscription;
 
       if (!isPro) {
         return res.status(403).json({
@@ -6119,31 +6766,52 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
-      // If client supplied updated items, perform a safe merge
+      const nowIso = new Date().toISOString();
       const { clientState } = req.body || {};
-      if (clientState && typeof clientState === 'object') {
-        if (Array.isArray(clientState.courses)) db.courses = clientState.courses;
-        if (Array.isArray(clientState.timetable)) db.timetable = clientState.timetable;
-        if (Array.isArray(clientState.assignments)) db.assignments = clientState.assignments;
-        if (Array.isArray(clientState.exams)) db.exams = clientState.exams;
-        if (Array.isArray(clientState.notes)) db.notes = clientState.notes;
-        if (Array.isArray(clientState.studySessions)) db.studySessions = clientState.studySessions;
-      }
+      const incomingPatch: Partial<DatabaseSchema> =
+        clientState && typeof clientState === 'object' ? { ...clientState } : {};
 
-      if (db.profile.mobileDevice) {
-        db.profile.mobileDevice.lastSyncedAt = new Date().toISOString();
-        db.profile.mobileDevice.status = 'connected';
-      }
+      // Non-destructive atomic union-merge so mobile sync never wipes existing courses, notes, lectures, or materials
+      let mergedDb = await writeWorkspaceNonDestructiveAsync(userId, incomingPatch, {
+        userEmail,
+        authoritativeSubscription: authSub.verified ? authSub.subscription : currentDb.profile.subscription,
+      });
 
-      writeDB(db, userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (mergedDb.profile?.mobileDevice) {
+        if (platform.isConfigured && isRealAccountUserId(userId)) {
+          mergedDb = await platform.mutateWorkspaceAtomically(userId, (current) => {
+            const updated: DatabaseSchema & { updatedAt?: string } = {
+              ...current,
+              profile: {
+                ...current.profile,
+                mobileDevice: current.profile.mobileDevice
+                  ? { ...current.profile.mobileDevice, lastSyncedAt: nowIso, status: 'connected' }
+                  : current.profile.mobileDevice,
+              },
+              updatedAt: nowIso,
+            };
+            inMemoryDbMap.set(`user_${userId}`, updated);
+            return { state: updated, result: updated };
+          });
+        } else {
+          mergedDb.profile.mobileDevice.lastSyncedAt = nowIso;
+          mergedDb.profile.mobileDevice.status = 'connected';
+          writeDB(mergedDb, userId, userEmail, { preserveSubscription: true });
+        }
+      }
 
       res.json({
         success: true,
-        syncedAt: new Date().toISOString(),
-        state: db,
+        syncedAt: nowIso,
+        state: mergedDb,
       });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to sync device data' });
+      res.status(503).json({
+        error: 'DATABASE_UNAVAILABLE',
+        unavailable: true,
+        message: 'Failed to sync device data safely',
+      });
     }
   });
 
@@ -6176,10 +6844,10 @@ Format cleanly in Markdown with bullet points:
     return 'US';
   }
 
-  // Google ID Token Server-Side Verification and Safe Account Association Endpoint
+  // Google ID Token Server-Side Verification, Persistent User/Session Creation & Safe Account Association Endpoint
   app.post('/api/auth/google', async (req, res) => {
     try {
-      const { credential } = req.body || {};
+      const { credential, state } = req.body || {};
       if (!credential || typeof credential !== 'string') {
         return res.status(400).json({
           success: false,
@@ -6206,9 +6874,18 @@ Format cleanly in Markdown with bullet points:
       }
 
       const tokenInfo: any = await tokeninfoResponse.json();
-      const googleSub = tokenInfo.sub;
-      const email = tokenInfo.email;
-      const name = tokenInfo.name || tokenInfo.given_name || 'Google Student';
+      const configuredClientId = sanitizeEnvVar(process.env.GOOGLE_CLIENT_ID || process.env.VITE_GOOGLE_CLIENT_ID || '');
+      if (configuredClientId && tokenInfo.aud && tokenInfo.aud !== configuredClientId) {
+        return res.status(401).json({
+          success: false,
+          error: 'INVALID_AUDIENCE',
+          message: 'Google ID token audience does not match this application.',
+        });
+      }
+
+      const googleSub = String(tokenInfo.sub || '').trim();
+      const email = typeof tokenInfo.email === 'string' ? tokenInfo.email.trim().toLowerCase() : '';
+      const name = String(tokenInfo.name || tokenInfo.given_name || (email ? email.split('@')[0] : 'Google Student')).trim();
       const picture = tokenInfo.picture || null;
       const emailVerified = tokenInfo.email_verified === 'true' || tokenInfo.email_verified === true;
 
@@ -6221,24 +6898,146 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
-      console.log('[Google Auth] backend authentication succeeded for user', {
-        email: email ? `${email.slice(0, 3)}***` : 'unknown',
-        sub: `${googleSub.slice(0, 6)}***`,
+      // Resolve or create persistent user document in Cloud Firestore
+      const platform = getActivePlatformAdapter();
+      const lookupResult = await findUserPersistentDetailedAsync({
+        userId: googleSub,
+        email: email || undefined,
       });
+      if (lookupResult.dbUnavailable) {
+        return res.status(503).json({
+          success: false,
+          code: 'DATABASE_UNAVAILABLE',
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Account database is temporarily unavailable. Please try again shortly.',
+        });
+      }
 
-      // Safe non-destructive account linking & authoritative Firestore + ledger subscription lookup
-      console.log('[Google Auth] account linking started');
-      const authSub = await resolveAuthoritativeSubscriptionAsync(googleSub, email, 'US');
-      console.log('[Google Auth] account linking completed');
+      let targetUser = lookupResult.user;
+      const nowIso = new Date().toISOString();
+      if (!targetUser) {
+        const newGoogleUser: StoredUserRecord = {
+          userId: googleSub,
+          username: name || (email ? email.split('@')[0] : googleSub),
+          name: name || 'Google Student',
+          email: email || `${googleSub}@studyplanner.internal`,
+          googleId: googleSub,
+          authProvider: 'google',
+          emailVerified: Boolean(emailVerified),
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        if (platform.isConfigured) {
+          try {
+            await platform.saveUser(newGoogleUser);
+            targetUser = newGoogleUser;
+          } catch {
+            return res.status(503).json({
+              success: false,
+              code: 'DATABASE_UNAVAILABLE',
+              error: 'DATABASE_UNAVAILABLE',
+              unavailable: true,
+              message: 'Unable to save Google account right now. Please try again.',
+            });
+          }
+        } else if (isProductionRuntime() || isServerless) {
+          return res.status(503).json({
+            success: false,
+            code: 'DATABASE_UNAVAILABLE',
+            error: 'DATABASE_UNAVAILABLE',
+            unavailable: true,
+            message: 'Persistent database is required for sign-in.',
+          });
+        } else {
+          targetUser = upsertUser(newGoogleUser);
+        }
+      } else {
+        targetUser.googleId = targetUser.googleId || googleSub;
+        targetUser.updatedAt = nowIso;
+        if (email && isRealNonInternalEmail(email) && (!targetUser.email || targetUser.email.endsWith('@studyplanner.internal'))) {
+          targetUser.email = email;
+        }
+        if (platform.isConfigured) {
+          await platform.saveUser(targetUser).catch(() => {});
+        } else {
+          upsertUser(targetUser);
+        }
+      }
+
+      // Authoritative persistent Firestore entitlement check
+      const authSub = await resolveAuthoritativeSubscriptionAsync(targetUser.userId, targetUser.email || email, 'US');
+
+      // Non-destructive workspace initialization / optional guest merge
+      try {
+        const incomingState: Partial<DatabaseSchema> =
+          state && typeof state === 'object' ? { ...(state as DatabaseSchema) } : {};
+        incomingState.profile = {
+          ...(incomingState.profile || ({} as any)),
+          userId: targetUser.userId,
+          name: targetUser.name || name,
+          email: targetUser.email || email || '',
+          ...(picture ? { photoURL: picture } : {}),
+        };
+        await writeWorkspaceNonDestructiveAsync(targetUser.userId, incomingState, {
+          userEmail: targetUser.email || email,
+          authoritativeSubscription: authSub.verified && !authSub.unavailable ? authSub.subscription : undefined,
+        });
+      } catch (wsErr) {
+        console.warn('[Google Auth] Non-fatal workspace sync warning:', (wsErr as Error)?.message);
+      }
+
+      // Sign HS256 JWT and persist revocable session so reloads & cold starts stay signed in
+      const signedJwt = signJwtToken({
+        uid: targetUser.userId,
+        userId: targetUser.userId,
+        email: targetUser.email || email,
+        name: targetUser.username || targetUser.name || name,
+      });
+      const expiresAt = Date.now() + 30 * 24 * 60 * 60 * 1000;
+      if (platform.isConfigured) {
+        try {
+          await platform.saveSession({
+            tokenHash: hashSessionToken(signedJwt),
+            userId: targetUser.userId,
+            email: targetUser.email || email || '',
+            createdAt: Date.now(),
+            expiresAt,
+            revokedAt: null,
+          });
+        } catch {
+          return res.status(503).json({
+            success: false,
+            code: 'DATABASE_UNAVAILABLE',
+            error: 'DATABASE_UNAVAILABLE',
+            unavailable: true,
+            message: 'Unable to persist authenticated session right now. Please try again.',
+          });
+        }
+      } else {
+        saveSession({
+          token: signedJwt,
+          userId: targetUser.userId,
+          email: targetUser.email || email || '',
+          createdAt: Date.now(),
+          expiresAt,
+        });
+      }
+
+      setAuthSessionCookie(req, res, signedJwt);
+      res.setHeader('x-session-token', signedJwt);
+
       console.log('[Google Auth] Premium status retrieved:', authSub.hasActiveSubscription ? `Active (${authSub.subscription.plan})` : 'Free Tier');
 
       return res.json({
         success: true,
+        token: signedJwt,
         user: {
-          uid: googleSub,
+          ...sanitizeUser(targetUser),
+          uid: targetUser.userId,
           googleId: googleSub,
-          email: email || null,
-          displayName: name,
+          email: targetUser.email || email || null,
+          displayName: targetUser.name || name,
           photoURL: picture,
           emailVerified,
         },
@@ -6246,7 +7045,9 @@ Format cleanly in Markdown with bullet points:
         subscription: authSub.subscription.subscriptionStatus === 'free' ? null : authSub.subscription,
         entitlementVerified: authSub.verified,
         verificationUnavailable: authSub.unavailable,
+        unavailable: authSub.unavailable,
         persistentStoreConfigured: authSub.persistentStoreConfigured,
+        authSecretConfigured: isAuthSecretConfigured(),
       });
     } catch (err: any) {
       console.error('[Google Auth] Internal server error during Google token verification:', err);
@@ -6318,6 +7119,15 @@ Format cleanly in Markdown with bullet points:
       const platform = getActivePlatformAdapter();
 
       if (existingUser) {
+        if (
+          !existingUser.passwordHash &&
+          (existingUser.googleId || existingUser.authProvider === 'google' || existingUser.authProvider === 'firebase')
+        ) {
+          return res.status(409).json({
+            error: 'ACCOUNT_USES_OAUTH',
+            message: 'An account with this email or username uses Google / Firebase sign-in. Please sign in with that method.',
+          });
+        }
         if (!existingUser.passwordHash) {
           // Legacy user claiming their existing account and establishing password
           const salt = await bcrypt.genSalt(10);
@@ -6329,17 +7139,24 @@ Format cleanly in Markdown with bullet points:
               await platform.saveUser(existingUser);
             } catch (saveErr) {
               console.error('[Native Auth] Failed persisting upgraded user to Firestore:', (saveErr as Error)?.message);
-              if (isServerless) {
-                return res.status(503).json({
-                  success: false,
-                  code: 'DATABASE_UNAVAILABLE',
-                  error: 'DATABASE_UNAVAILABLE',
-                  message: 'Unable to save your account right now. Please try again in a moment.',
-                });
-              }
+              return res.status(503).json({
+                success: false,
+                code: 'DATABASE_UNAVAILABLE',
+                error: 'DATABASE_UNAVAILABLE',
+                unavailable: true,
+                message: 'Unable to save your account right now. Please try again in a moment.',
+              });
             }
+          } else if (isProductionRuntime() || isServerless) {
+            return res.status(503).json({
+              success: false,
+              code: 'DATABASE_UNAVAILABLE',
+              error: 'DATABASE_UNAVAILABLE',
+              unavailable: true,
+              message: 'Persistent database is required for registration.',
+            });
           }
-          targetUser = upsertUser(existingUser);
+          targetUser = platform.isConfigured ? existingUser : upsertUser(existingUser);
           clearAuthRateLimit(rateLimitKey);
           console.log(`[Native Auth] Upgraded legacy user ${targetUser.userId} with password credentials`);
         } else {
@@ -6375,40 +7192,47 @@ Format cleanly in Markdown with bullet points:
             await platform.saveUser(newUser);
           } catch (saveErr) {
             console.error('[Native Auth] Failed persisting new user to Firestore:', (saveErr as Error)?.message);
-            if (isServerless) {
-              return res.status(503).json({
-                success: false,
-                code: 'DATABASE_UNAVAILABLE',
-                error: 'DATABASE_UNAVAILABLE',
-                message: 'Unable to create your account right now because persistent storage is temporarily unavailable. Please try again.',
-              });
-            }
+            return res.status(503).json({
+              success: false,
+              code: 'DATABASE_UNAVAILABLE',
+              error: 'DATABASE_UNAVAILABLE',
+              unavailable: true,
+              message: 'Unable to create your account right now because persistent storage is temporarily unavailable. Please try again.',
+            });
           }
+        } else if (isProductionRuntime() || isServerless) {
+          return res.status(503).json({
+            success: false,
+            code: 'DATABASE_UNAVAILABLE',
+            error: 'DATABASE_UNAVAILABLE',
+            unavailable: true,
+            message: 'Persistent database is required for registration.',
+          });
         }
-        targetUser = upsertUser(newUser);
+        targetUser = platform.isConfigured ? newUser : upsertUser(newUser);
         clearAuthRateLimit(rateLimitKey);
       }
 
-      // Seamless migration: If client provided existing local data, merge and link immediately
-      if (state && typeof state === 'object') {
-        try {
-          await hydrateWorkspaceFromFirestoreAsync(targetUser.userId, targetUser.email);
-          const userDb = readDB(targetUser.userId, targetUser.email);
-          const merged = mergeDatabaseStates(userDb, state as DatabaseSchema);
-          merged.profile.userId = targetUser.userId;
-          merged.profile.name = targetUser.username || targetUser.name;
-          writeDB(merged, targetUser.userId, targetUser.email);
-          if (platform.isConfigured) {
-            await platform.saveWorkspace(targetUser.userId, merged).catch(() => {});
-          }
-          console.log(`[Native Auth] Automatically migrated local data to user ${targetUser.userId}`);
-        } catch (mErr) {
-          console.warn('[Native Auth] Non-fatal state merge warning:', mErr);
-        }
-      }
-
-      // Authoritative persistent Firestore + ledger entitlement check
+      // Authoritative persistent Firestore entitlement check BEFORE workspace init
       const authSub = await resolveAuthoritativeSubscriptionAsync(targetUser.userId, targetUser.email, 'US');
+
+      // Ensure workspace exists / safely merge initial local data inside Cloud Firestore
+      try {
+        const incomingState: Partial<DatabaseSchema> =
+          state && typeof state === 'object' ? { ...(state as DatabaseSchema) } : {};
+        incomingState.profile = {
+          ...(incomingState.profile || ({} as any)),
+          userId: targetUser.userId,
+          name: targetUser.username || targetUser.name,
+          email: targetUser.email,
+        };
+        await writeWorkspaceNonDestructiveAsync(targetUser.userId, incomingState, {
+          userEmail: targetUser.email,
+          authoritativeSubscription: authSub.verified && !authSub.unavailable ? authSub.subscription : undefined,
+        });
+      } catch (mErr) {
+        console.warn('[Native Auth] Workspace initialization/merge warning on signup:', (mErr as Error)?.message);
+      }
 
       // Generate signed JWT token containing uid
       const signedJwt = signJwtToken({
@@ -6435,27 +7259,38 @@ Format cleanly in Markdown with bullet points:
         createdAt: Date.now(),
         expiresAt,
       };
-      saveSession(sessionRecordA);
-      saveSession(sessionRecordB);
       if (platform.isConfigured) {
-        await Promise.all([
-          platform.saveSession({
-            tokenHash: hashSessionToken(sessionRecordA.token),
-            userId: sessionRecordA.userId,
-            email: sessionRecordA.email,
-            createdAt: sessionRecordA.createdAt,
-            expiresAt: sessionRecordA.expiresAt,
-            revokedAt: null,
-          }).catch(() => {}),
-          platform.saveSession({
-            tokenHash: hashSessionToken(sessionRecordB.token),
-            userId: sessionRecordB.userId,
-            email: sessionRecordB.email,
-            createdAt: sessionRecordB.createdAt,
-            expiresAt: sessionRecordB.expiresAt,
-            revokedAt: null,
-          }).catch(() => {}),
-        ]);
+        try {
+          await Promise.all([
+            platform.saveSession({
+              tokenHash: hashSessionToken(sessionRecordA.token),
+              userId: sessionRecordA.userId,
+              email: sessionRecordA.email,
+              createdAt: sessionRecordA.createdAt,
+              expiresAt: sessionRecordA.expiresAt,
+              revokedAt: null,
+            }),
+            platform.saveSession({
+              tokenHash: hashSessionToken(sessionRecordB.token),
+              userId: sessionRecordB.userId,
+              email: sessionRecordB.email,
+              createdAt: sessionRecordB.createdAt,
+              expiresAt: sessionRecordB.expiresAt,
+              revokedAt: null,
+            }),
+          ]);
+        } catch (sessErr) {
+          return res.status(503).json({
+            success: false,
+            code: 'DATABASE_UNAVAILABLE',
+            error: 'DATABASE_UNAVAILABLE',
+            unavailable: true,
+            message: 'Unable to create persistent session right now. Please try again.',
+          });
+        }
+      } else {
+        saveSession(sessionRecordA);
+        saveSession(sessionRecordB);
       }
 
       // Set secure HttpOnly cookie & session header
@@ -6474,7 +7309,9 @@ Format cleanly in Markdown with bullet points:
         subscription: authSub.subscription.subscriptionStatus === 'free' ? null : authSub.subscription,
         entitlementVerified: authSub.verified,
         verificationUnavailable: authSub.unavailable,
+        unavailable: authSub.unavailable,
         persistentStoreConfigured: authSub.persistentStoreConfigured,
+        authSecretConfigured: isAuthSecretConfigured(),
       });
     } catch (err: any) {
       console.error('[Native Auth] Error registering account:', err);
@@ -6553,8 +7390,16 @@ Format cleanly in Markdown with bullet points:
 
       const platform = getActivePlatformAdapter();
 
-      // Support legacy accounts that were created prior to password credentials
+      // Support legacy accounts that were created prior to password credentials (never hijack OAuth accounts)
       if (!user.passwordHash) {
+        if (user.googleId || user.authProvider === 'google' || user.authProvider === 'firebase') {
+          return res.status(401).json({
+            success: false,
+            code: 'ACCOUNT_USES_OAUTH',
+            error: 'ACCOUNT_USES_OAUTH',
+            message: 'This account uses Google / Firebase sign-in. Please sign in with that provider.',
+          });
+        }
         if (password.length < 6) {
           return res.status(400).json({
             success: false,
@@ -6566,9 +7411,10 @@ Format cleanly in Markdown with bullet points:
         const salt = await bcrypt.genSalt(10);
         user.passwordHash = await bcrypt.hash(password, salt);
         user.updatedAt = new Date().toISOString();
-        upsertUser(user);
         if (platform.isConfigured) {
-          await platform.saveUser(user).catch(() => {});
+          await platform.saveUser(user);
+        } else {
+          upsertUser(user);
         }
         console.log(`[Native Auth] Established initial password for legacy user ${user.userId} (${user.username || user.name})`);
       } else {
@@ -6586,25 +7432,25 @@ Format cleanly in Markdown with bullet points:
 
       clearAuthRateLimit(rateLimitKey);
 
-      // Hydrate persistent workspace from Firestore before optional local merge
-      await hydrateWorkspaceFromFirestoreAsync(user.userId, user.email);
+      // Authoritative persistent Firestore entitlement check
+      const authSub = await resolveAuthoritativeSubscriptionAsync(user.userId, user.email, 'US');
 
       if (state && typeof state === 'object') {
         try {
-          const userDb = readDB(user.userId, user.email);
-          const merged = mergeDatabaseStates(userDb, state as DatabaseSchema);
-          merged.profile.userId = user.userId;
-          writeDB(merged, user.userId, user.email);
-          if (platform.isConfigured) {
-            await platform.saveWorkspace(user.userId, merged).catch(() => {});
-          }
+          const incomingState: Partial<DatabaseSchema> = { ...(state as DatabaseSchema) };
+          incomingState.profile = {
+            ...(incomingState.profile || ({} as any)),
+            userId: user.userId,
+            email: user.email,
+          };
+          await writeWorkspaceNonDestructiveAsync(user.userId, incomingState, {
+            userEmail: user.email,
+            authoritativeSubscription: authSub.verified && !authSub.unavailable ? authSub.subscription : undefined,
+          });
         } catch (mErr) {
           console.warn('[Native Auth] Non-fatal state merge warning on login:', mErr);
         }
       }
-
-      // Authoritative persistent Firestore + ledger entitlement check
-      const authSub = await resolveAuthoritativeSubscriptionAsync(user.userId, user.email, 'US');
 
       // Generate signed JWT token containing uid
       const signedJwt = signJwtToken({
@@ -6631,27 +7477,38 @@ Format cleanly in Markdown with bullet points:
         createdAt: Date.now(),
         expiresAt,
       };
-      saveSession(sessionRecordA);
-      saveSession(sessionRecordB);
       if (platform.isConfigured) {
-        await Promise.all([
-          platform.saveSession({
-            tokenHash: hashSessionToken(sessionRecordA.token),
-            userId: sessionRecordA.userId,
-            email: sessionRecordA.email,
-            createdAt: sessionRecordA.createdAt,
-            expiresAt: sessionRecordA.expiresAt,
-            revokedAt: null,
-          }).catch(() => {}),
-          platform.saveSession({
-            tokenHash: hashSessionToken(sessionRecordB.token),
-            userId: sessionRecordB.userId,
-            email: sessionRecordB.email,
-            createdAt: sessionRecordB.createdAt,
-            expiresAt: sessionRecordB.expiresAt,
-            revokedAt: null,
-          }).catch(() => {}),
-        ]);
+        try {
+          await Promise.all([
+            platform.saveSession({
+              tokenHash: hashSessionToken(sessionRecordA.token),
+              userId: sessionRecordA.userId,
+              email: sessionRecordA.email,
+              createdAt: sessionRecordA.createdAt,
+              expiresAt: sessionRecordA.expiresAt,
+              revokedAt: null,
+            }),
+            platform.saveSession({
+              tokenHash: hashSessionToken(sessionRecordB.token),
+              userId: sessionRecordB.userId,
+              email: sessionRecordB.email,
+              createdAt: sessionRecordB.createdAt,
+              expiresAt: sessionRecordB.expiresAt,
+              revokedAt: null,
+            }),
+          ]);
+        } catch {
+          return res.status(503).json({
+            success: false,
+            code: 'DATABASE_UNAVAILABLE',
+            error: 'DATABASE_UNAVAILABLE',
+            unavailable: true,
+            message: 'Unable to persist login session right now. Please try again.',
+          });
+        }
+      } else {
+        saveSession(sessionRecordA);
+        saveSession(sessionRecordB);
       }
 
       // Set secure HttpOnly cookie & session token header
@@ -6670,7 +7527,9 @@ Format cleanly in Markdown with bullet points:
         subscription: authSub.subscription.subscriptionStatus === 'free' ? null : authSub.subscription,
         entitlementVerified: authSub.verified,
         verificationUnavailable: authSub.unavailable,
+        unavailable: authSub.unavailable,
         persistentStoreConfigured: authSub.persistentStoreConfigured,
+        authSecretConfigured: isAuthSecretConfigured(),
       });
     } catch (err: any) {
       console.error('[Native Auth] Error logging in:', err?.message || err);
@@ -6688,9 +7547,7 @@ Format cleanly in Markdown with bullet points:
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     try {
       const platform = getActivePlatformAdapter();
-      const tokensToRevoke = new Set<string>();
-      const primaryToken = getSessionTokenFromRequest(req);
-      if (primaryToken) tokensToRevoke.add(primaryToken);
+      const tokensToRevoke = new Set<string>(getSessionTokenCandidatesFromRequest(req));
       if (req.cookies?.study_session && typeof req.cookies.study_session === 'string') {
         tokensToRevoke.add(req.cookies.study_session);
       }
@@ -6722,6 +7579,19 @@ Format cleanly in Markdown with bullet points:
     res.setHeader('Content-Type', 'application/json; charset=utf-8');
     try {
       const userContext = await authenticateRequestAsync(req);
+      if (userContext.dbUnavailable) {
+        return res.status(503).json({
+          success: false,
+          code: 'DATABASE_UNAVAILABLE',
+          error: 'DATABASE_UNAVAILABLE',
+          authenticated: false,
+          verificationUnavailable: true,
+          unavailable: true,
+          persistentStoreConfigured: getPersistentStoreStatus().configured,
+          authSecretConfigured: isAuthSecretConfigured(),
+          message: 'Unable to verify session right now. Cached local status remains intact.',
+        });
+      }
       if (!userContext.authenticated || !isRealAccountUserId(userContext.userId)) {
         return res.json({
           authenticated: false,
@@ -6730,6 +7600,9 @@ Format cleanly in Markdown with bullet points:
           subscription: null,
           entitlementVerified: true,
           verificationUnavailable: false,
+          unavailable: false,
+          persistentStoreConfigured: getPersistentStoreStatus().configured,
+          authSecretConfigured: isAuthSecretConfigured(),
         });
       }
 
@@ -6746,6 +7619,9 @@ Format cleanly in Markdown with bullet points:
             error: 'DATABASE_UNAVAILABLE',
             authenticated: false,
             verificationUnavailable: true,
+            unavailable: true,
+            persistentStoreConfigured: getPersistentStoreStatus().configured,
+            authSecretConfigured: isAuthSecretConfigured(),
             message: 'Unable to verify session right now. Please try again.',
           });
         }
@@ -6756,17 +7632,33 @@ Format cleanly in Markdown with bullet points:
           subscription: null,
           entitlementVerified: true,
           verificationUnavailable: false,
+          unavailable: false,
+          persistentStoreConfigured: getPersistentStoreStatus().configured,
+          authSecretConfigured: isAuthSecretConfigured(),
         });
       }
 
-      await hydrateWorkspaceFromFirestoreAsync(user.userId, user.email);
+      const hydration = await hydrateWorkspaceFromFirestoreAsync(user.userId, user.email);
+      if (hydration.unavailable) {
+        return res.status(503).json({
+          success: false,
+          code: 'DATABASE_UNAVAILABLE',
+          error: 'DATABASE_UNAVAILABLE',
+          authenticated: false,
+          verificationUnavailable: true,
+          unavailable: true,
+          persistentStoreConfigured: getPersistentStoreStatus().configured,
+          authSecretConfigured: isAuthSecretConfigured(),
+          message: 'Cloud Firestore is temporarily unavailable. Cached local data remains safe.',
+        });
+      }
       const authSub = await resolveAuthoritativeSubscriptionAsync(user.userId, user.email, 'US');
       const subInfo =
         authSub.unavailable || authSub.subscription.subscriptionStatus === 'free'
           ? null
           : authSub.subscription;
 
-      const existingToken = getSessionTokenFromRequest(req);
+      const existingToken = (req as any).resolvedSessionToken || getSessionTokenFromRequest(req);
       const existingJwtValid = Boolean(existingToken && verifyJwtSignature(existingToken).valid);
       const signedJwt = existingJwtValid && existingToken
         ? existingToken
@@ -6786,7 +7678,6 @@ Format cleanly in Markdown with bullet points:
           createdAt: Date.now(),
           expiresAt: Date.now() + 30 * 24 * 60 * 60 * 1000,
         };
-        saveSession(refreshedSession);
         if (platform.isConfigured) {
           await platform.saveSession({
             tokenHash: hashSessionToken(refreshedSession.token),
@@ -6796,6 +7687,8 @@ Format cleanly in Markdown with bullet points:
             expiresAt: refreshedSession.expiresAt,
             revokedAt: null,
           }).catch(() => {});
+        } else {
+          saveSession(refreshedSession);
         }
       }
 
@@ -6810,7 +7703,9 @@ Format cleanly in Markdown with bullet points:
         subscription: subInfo,
         entitlementVerified: authSub.verified,
         verificationUnavailable: authSub.unavailable,
+        unavailable: authSub.unavailable,
         persistentStoreConfigured: authSub.persistentStoreConfigured,
+        authSecretConfigured: isAuthSecretConfigured(),
       });
     } catch (err: any) {
       console.error('[Native Auth] Error checking session:', err?.message || err);
@@ -6908,7 +7803,7 @@ Format cleanly in Markdown with bullet points:
         }
       }
 
-      if (!user) {
+      if (!user && !isFirestoreAuthoritativeMode()) {
         const users = readUsers();
         user = users.find(u => u.passwordResetToken === tokenHash && (u.passwordResetExpires || 0) > Date.now());
       }
@@ -6945,6 +7840,14 @@ Format cleanly in Markdown with bullet points:
   app.post('/api/auth/firebase-sync', async (req, res) => {
     try {
       const authCtx = await authenticateRequestAsync(req);
+      if (authCtx.dbUnavailable) {
+        return res.status(503).json({
+          success: false,
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Persistent database is temporarily unavailable.',
+        });
+      }
       if (!authCtx.authenticated || !isRealAccountUserId(authCtx.userId)) {
         return res.status(401).json({
           success: false,
@@ -6957,7 +7860,16 @@ Format cleanly in Markdown with bullet points:
       const cleanEmail = (authCtx.userEmail || '').trim().toLowerCase();
       const cleanUid = authCtx.userId!;
 
-      let user = await findUserPersistentAsync({ userId: cleanUid, email: cleanEmail || undefined });
+      const userLookup = await findUserPersistentDetailedAsync({ userId: cleanUid, email: cleanEmail || undefined });
+      if (userLookup.dbUnavailable) {
+        return res.status(503).json({
+          success: false,
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Persistent database is temporarily unavailable.',
+        });
+      }
+      let user = userLookup.user;
       if (!user) {
         user = {
           userId: cleanUid,
@@ -6970,11 +7882,10 @@ Format cleanly in Markdown with bullet points:
         };
         const platform = getActivePlatformAdapter();
         if (platform.isConfigured) {
-          await platform.saveUser(user).catch((saveErr) => {
-            console.warn('[Firebase Sync] Persistent user write warning:', (saveErr as Error)?.message);
-          });
+          await platform.saveUser(user);
+        } else {
+          upsertUser(user);
         }
-        upsertUser(user);
       }
 
       const authSub = await resolveAuthoritativeSubscriptionAsync(user.userId, user.email, 'US');
@@ -6985,6 +7896,9 @@ Format cleanly in Markdown with bullet points:
         subscription: authSub.subscription.subscriptionStatus === 'free' ? null : authSub.subscription,
         entitlementVerified: authSub.verified,
         verificationUnavailable: authSub.unavailable,
+        unavailable: authSub.unavailable,
+        persistentStoreConfigured: authSub.persistentStoreConfigured,
+        authSecretConfigured: isAuthSecretConfigured(),
       });
     } catch (err: any) {
       return res.status(500).json({ success: false, error: 'SYNC_FAILED', message: 'Sync failed.' });
@@ -6995,6 +7909,13 @@ Format cleanly in Markdown with bullet points:
   app.post(['/api/auth/migrate', '/api/auth/associate-data'], async (req, res) => {
     try {
       const authCtx = await authenticateRequestAsync(req);
+      if (authCtx.dbUnavailable) {
+        return res.status(503).json({
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Cloud Firestore is temporarily unavailable. Your local data remains safely preserved.',
+        });
+      }
       if (!authCtx.authenticated || !isRealAccountUserId(authCtx.userId)) {
         return res.status(401).json({
           error: 'UNAUTHORIZED',
@@ -7004,10 +7925,10 @@ Format cleanly in Markdown with bullet points:
 
       const effectiveUserId = authCtx.userId!;
       const effectiveUserEmail = authCtx.userEmail;
-      const clientState = (req.body?.state || req.body?.localData) as DatabaseSchema;
+      const clientState = (req.body?.state || req.body?.localData) as Partial<DatabaseSchema> | undefined;
 
       // Ownership verification BEFORE linking: never silently merge another real registered user's local records
-      const sourceProfileUid = String(clientState?.profile?.userId || clientState?.profile?.id || '').trim();
+      const sourceProfileUid = String(clientState?.profile?.userId || (clientState?.profile as any)?.id || '').trim();
       if (sourceProfileUid && isRealAccountUserId(sourceProfileUid) && sourceProfileUid !== effectiveUserId) {
         return res.status(409).json({
           success: false,
@@ -7031,10 +7952,16 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
-      // Hydrate existing Firestore workspace first so nothing on the server is overwritten
-      await hydrateWorkspaceFromFirestoreAsync(effectiveUserId, effectiveUserEmail);
-      const existingDb = readDB(effectiveUserId, effectiveUserEmail);
+      const hydration = await hydrateWorkspaceFromFirestoreAsync(effectiveUserId, effectiveUserEmail);
+      if (hydration.unavailable) {
+        return res.status(503).json({
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Cloud Firestore is temporarily unavailable. Local data was not modified.',
+        });
+      }
 
+      const existingDb = hydration.state || readDB(effectiveUserId, effectiveUserEmail);
       const countEntities = (d: DatabaseSchema) => ({
         courses: (d.courses || []).length,
         timetable: (d.timetable || []).length,
@@ -7047,106 +7974,24 @@ Format cleanly in Markdown with bullet points:
       });
       const beforeCounts = countEntities(existingDb);
 
-      if (clientState) {
-        // Safe, non-destructive, idempotent merge of all entities:
-        // Merge courses
-        const courseMap = new Map<string, any>();
-        (existingDb.courses || []).forEach(c => courseMap.set(c.id, c));
-        (clientState.courses || []).forEach(c => {
-          if (!courseMap.has(c.id)) {
-            courseMap.set(c.id, c);
-          }
-        });
-        existingDb.courses = Array.from(courseMap.values());
+      const authSub = await resolveAuthoritativeSubscriptionAsync(effectiveUserId, effectiveUserEmail, 'US');
+      const incomingPayload: Partial<DatabaseSchema> = clientState ? { ...clientState } : {};
+      incomingPayload.profile = {
+        ...(existingDb.profile || ({} as any)),
+        ...(incomingPayload.profile || ({} as any)),
+        name: incomingPayload.profile?.name || existingDb.profile?.name || 'Student',
+        email: effectiveUserEmail || incomingPayload.profile?.email || existingDb.profile?.email || '',
+        userId: effectiveUserId,
+        language: incomingPayload.profile?.language || existingDb.profile?.language || 'en',
+      };
 
-        // Merge timetable
-        const timetableMap = new Map<string, any>();
-        (existingDb.timetable || []).forEach(t => timetableMap.set(t.id, t));
-        (clientState.timetable || []).forEach(t => {
-          if (!timetableMap.has(t.id)) {
-            timetableMap.set(t.id, t);
-          }
-        });
-        existingDb.timetable = Array.from(timetableMap.values());
+      // Atomic transactional non-destructive merge inside Cloud Firestore
+      const mergedDb = await writeWorkspaceNonDestructiveAsync(effectiveUserId, incomingPayload, {
+        userEmail: effectiveUserEmail,
+        authoritativeSubscription: authSub.verified && !authSub.unavailable ? authSub.subscription : undefined,
+      });
 
-        // Merge assignments
-        const assignmentMap = new Map<string, any>();
-        (existingDb.assignments || []).forEach(a => assignmentMap.set(a.id, a));
-        (clientState.assignments || []).forEach(a => {
-          if (!assignmentMap.has(a.id)) {
-            assignmentMap.set(a.id, a);
-          }
-        });
-        existingDb.assignments = Array.from(assignmentMap.values());
-
-        // Merge exams
-        const examMap = new Map<string, any>();
-        (existingDb.exams || []).forEach(e => examMap.set(e.id, e));
-        (clientState.exams || []).forEach(e => {
-          if (!examMap.has(e.id)) {
-            examMap.set(e.id, e);
-          }
-        });
-        existingDb.exams = Array.from(examMap.values());
-
-        // Merge notes
-        const notesMap = new Map<string, any>();
-        (existingDb.notes || []).forEach(n => notesMap.set(n.id, n));
-        (clientState.notes || []).forEach(n => {
-          if (!notesMap.has(n.id)) {
-            notesMap.set(n.id, n);
-          }
-        });
-        existingDb.notes = Array.from(notesMap.values());
-
-        // Merge studySessions
-        const sessionMap = new Map<string, any>();
-        (existingDb.studySessions || []).forEach(s => sessionMap.set(s.id, s));
-        (clientState.studySessions || []).forEach(s => {
-          if (!sessionMap.has(s.id)) {
-            sessionMap.set(s.id, s);
-          }
-        });
-        existingDb.studySessions = Array.from(sessionMap.values());
-
-        // Merge studyMaterials
-        const materialMap = new Map<string, any>();
-        (existingDb.studyMaterials || []).forEach(m => materialMap.set(m.id, m));
-        (clientState.studyMaterials || []).forEach(m => {
-          if (!materialMap.has(m.id)) {
-            materialMap.set(m.id, m);
-          }
-        });
-        existingDb.studyMaterials = Array.from(materialMap.values());
-
-        // Merge audioLectures
-        const audioMap = new Map<string, any>();
-        (existingDb.audioLectures || []).forEach(a => audioMap.set(a.id, a));
-        (clientState.audioLectures || []).forEach(a => {
-          if (!audioMap.has(a.id)) {
-            audioMap.set(a.id, a);
-          }
-        });
-        existingDb.audioLectures = Array.from(audioMap.values());
-
-        // Update profile identity safely (subscription entitlement stays strictly ledger-controlled)
-        if (clientState.profile) {
-          existingDb.profile.name = clientState.profile.name || existingDb.profile.name;
-          existingDb.profile.email = effectiveUserEmail || clientState.profile.email || existingDb.profile.email;
-          existingDb.profile.userId = effectiveUserId;
-          if (clientState.profile.language) {
-            existingDb.profile.language = clientState.profile.language;
-          }
-        }
-      }
-
-      // Write merged academic state (writeDB enforces authoritative ledger subscription & mirrors to Firestore)
-      writeDB(existingDb, effectiveUserId, effectiveUserEmail);
-      const platform = getActivePlatformAdapter();
-      if (platform.isConfigured) {
-        await platform.saveWorkspace(effectiveUserId, existingDb).catch(() => {});
-      }
-      const mergedCounts = countEntities(existingDb);
+      const mergedCounts = countEntities(mergedDb);
       return res.json({
         success: true,
         idempotent: true,
@@ -7154,11 +7999,15 @@ Format cleanly in Markdown with bullet points:
         beforeCounts,
         mergedCounts,
         message: 'Local academic data associated safely.',
-        subscription: existingDb.profile?.subscription,
+        subscription: mergedDb.profile?.subscription,
       });
     } catch (err: any) {
       console.error('[Email Auth] Error associating data:', err);
-      return res.status(500).json({ error: 'FAILED_TO_ASSOCIATE', message: err.message });
+      return res.status(503).json({
+        error: 'DATABASE_UNAVAILABLE',
+        unavailable: true,
+        message: err?.message || 'Failed to associate local data safely.',
+      });
     }
   });
 
@@ -7168,27 +8017,67 @@ Format cleanly in Markdown with bullet points:
     res.json({ country, isIndia: country === 'IN' });
   });
 
-  // Public subscription gateway configuration endpoint
-  app.get('/api/subscription/config', (req, res) => {
+  const buildPayPalPublicConfig = () => {
     const paypalCreds = getPaypalCredentials();
-    const paypalCid = paypalCreds.clientId || process.env.VITE_PAYPAL_CLIENT_ID || '';
+    const paypalCid = sanitizeEnvVar(paypalCreds.clientId || process.env.VITE_PAYPAL_CLIENT_ID || '');
     const paypalMode = paypalCreds.mode;
-    const razorpayKey = process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID || '';
-    const paypalMonthlyPlanId = paypalCreds.monthlyPlanId || '';
-    const paypalYearlyPlanId = paypalCreds.yearlyPlanId || '';
+    const razorpayKey = sanitizeEnvVar(process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID || '');
+    const paypalMonthlyPlanId = sanitizeEnvVar(paypalCreds.monthlyPlanId || '');
+    const paypalYearlyPlanId = sanitizeEnvVar(paypalCreds.yearlyPlanId || '');
     const paypalRecurringAvailable = Boolean(paypalCid && paypalMonthlyPlanId && paypalYearlyPlanId);
 
-    res.json({
+    return {
+      intlGateway: 'paypal' as const,
+      clientId: paypalCid,
       paypalClientId: paypalCid,
+      mode: paypalMode,
       paypalMode,
-      razorpayKeyId: razorpayKey,
+      PAYPAL_CLIENT_ID: paypalCid,
+      PAYPAL_MODE: paypalMode,
       isPayPalConfigured: Boolean(paypalCid),
-      isRazorpayConfigured: Boolean(razorpayKey),
+      recurringAvailable: paypalRecurringAvailable,
       paypalRecurringAvailable,
+      monthlyPlanId: paypalMonthlyPlanId || null,
+      yearlyPlanId: paypalYearlyPlanId || null,
       paypalMonthlyPlanId: paypalMonthlyPlanId || null,
       paypalYearlyPlanId: paypalYearlyPlanId || null,
-    });
+      razorpayKeyId: razorpayKey,
+      isRazorpayConfigured: Boolean(razorpayKey),
+    };
+  };
+
+  // Public subscription gateway configuration endpoints (PayPal & Razorpay)
+  app.get(['/api/subscription/config', '/api/subscription/paypal-config'], (_req, res) => {
+    res.json(buildPayPalPublicConfig());
   });
+
+  const resolvePublicBaseOrigin = (req: express.Request): string => {
+    const originHeader = String(req.headers.origin || '').trim();
+    if (originHeader && /^https?:\/\/[^/]+$/i.test(originHeader)) {
+      return originHeader.replace(/\/+$/, '');
+    }
+    const forwardedHost = String(req.headers['x-forwarded-host'] || req.headers.host || '').trim();
+    if (forwardedHost) {
+      const proto = String(req.headers['x-forwarded-proto'] || (isProductionRuntime() ? 'https' : req.protocol || 'http'))
+        .split(',')[0]
+        .trim();
+      return `${proto}://${forwardedHost}`.replace(/\/+$/, '');
+    }
+    const appUrl = sanitizeEnvVar(process.env.APP_URL);
+    if (appUrl && /^https?:\/\//i.test(appUrl)) {
+      return appUrl.replace(/\/+$/, '');
+    }
+    return 'http://localhost:3000';
+  };
+
+  const sanitizeSameOriginReturnUrl = (rawUrl: unknown, baseOrigin: string, fallbackUrl: string): string => {
+    if (typeof rawUrl !== 'string' || !rawUrl.trim()) return fallbackUrl;
+    try {
+      const parsed = new URL(rawUrl.trim());
+      if (parsed.origin === baseOrigin) return parsed.toString();
+    } catch {}
+    return fallbackUrl;
+  };
 
   // Create Checkout Order securely on the backend
   app.post('/api/subscription/create-order', async (req, res) => {
@@ -7204,8 +8093,9 @@ Format cleanly in Markdown with bullet points:
       }
 
       // Enforce verified real Account prior to purchase (never allow 'default' or anonymous workspaces)
-      const { userId, userEmail } = getEffectiveUser(req);
-      if (!isRealAccountUserId(userId)) {
+      const reqUser = getEffectiveUser(req);
+      const { userId, userEmail, authenticated } = reqUser;
+      if (!authenticated || !isRealAccountUserId(userId)) {
         return res.status(401).json({
           success: false,
           error: 'ACCOUNT_REQUIRED',
@@ -7315,116 +8205,124 @@ Format cleanly in Markdown with bullet points:
           });
         }
       } else {
-        // PayPal
+        // International checkout routes to PayPal Orders v2 ($1.99/mo, $19.99/yr)
         const { clientId, clientSecret, apiBase, mode } = getPaypalCredentials();
         if (!clientId || !clientSecret) {
           const missingVars: string[] = [];
           if (!clientId) missingVars.push('PAYPAL_CLIENT_ID');
           if (!clientSecret) missingVars.push('PAYPAL_CLIENT_SECRET');
-          console.error(`[PayPal Config Error] Missing environment variables: ${missingVars.join(', ')}`);
           return res.status(400).json({
             success: false,
-            code: 'MISSING_PAYPAL_CONFIG',
+            error: 'MISSING_PAYPAL_CONFIG',
             name: 'Missing PayPal Configuration',
-            error: `PayPal API configuration error: Missing ${missingVars.join(', ')}`,
-            description: `The server requires ${missingVars.join(' and ')} to initiate PayPal checkout.`,
-            suggestedFix: `Configure ${missingVars.join(' and ')} in environment variables.`,
+            message: `PayPal API credentials missing on backend server: ${missingVars.join(', ')}.`,
           });
         }
 
+        const targetPlan = planType === 'yearly' ? 'yearly' : planType === 'quarterly' ? 'quarterly' : 'monthly';
+        const invoiceId = buildPayPalInvoiceId(userId!);
+        const baseOrigin = resolvePublicBaseOrigin(req);
+        const returnUrl = sanitizeSameOriginReturnUrl(
+          req.body?.returnUrl,
+          baseOrigin,
+          `${baseOrigin}/?paypal_checkout=success&plan=${targetPlan}`
+        );
+        const cancelUrl = sanitizeSameOriginReturnUrl(
+          req.body?.cancelUrl,
+          baseOrigin,
+          `${baseOrigin}/?paypal_checkout=cancelled`
+        );
+
         try {
           const accessToken = await fetchPaypalAccessToken(clientId, clientSecret, apiBase);
-
-          const orderPayload = {
-            intent: 'CAPTURE',
-            purchase_units: [
-              {
-                custom_id: userId,
-                amount: {
-                  currency_code: 'USD',
-                  value: amount.toFixed(2),
-                },
-                description: `Study Planner Premium (${planType})`,
-              },
-            ],
-          };
-
-          console.log(`[PayPal Create Order Request] POST ${apiBase}/v2/checkout/orders - Amount: $${amount.toFixed(2)} USD (${mode.toUpperCase()} mode)`);
-
           const ppRes = await fetch(`${apiBase}/v2/checkout/orders`, {
             method: 'POST',
             headers: {
               'Authorization': `Bearer ${accessToken}`,
               'Content-Type': 'application/json',
+              'PayPal-Request-Id': invoiceId,
             },
-            body: JSON.stringify(orderPayload),
+            body: JSON.stringify({
+              intent: 'CAPTURE',
+              purchase_units: [
+                {
+                  reference_id: `${targetPlan}_${String(userId).slice(0, 32)}`,
+                  description: `Study Planner Premium (${targetPlan === 'yearly' ? 'Yearly' : targetPlan === 'quarterly' ? 'Quarterly' : 'Monthly'})`,
+                  custom_id: userId,
+                  invoice_id: invoiceId,
+                  amount: {
+                    currency_code: 'USD',
+                    value: amount.toFixed(2),
+                  },
+                },
+              ],
+              application_context: {
+                brand_name: 'Study Planner',
+                landing_page: 'BILLING',
+                user_action: 'PAY_NOW',
+                shipping_preference: 'NO_SHIPPING',
+                return_url: returnUrl,
+                cancel_url: cancelUrl,
+              },
+            }),
           });
 
-          const ppBodyText = await ppRes.text();
-          console.log(`[PayPal Create Order Response] Status: ${ppRes.status}, Body: ${ppBodyText}`);
+          const ppText = await ppRes.text();
+          let ppData: any = {};
+          try { ppData = JSON.parse(ppText); } catch {}
 
-          if (!ppRes.ok) {
-            let parsedErr: any = {};
-            try { parsedErr = JSON.parse(ppBodyText); } catch (e) {}
-            const errName = parsedErr.name || 'PayPal Order Creation Error';
-            const errDetails = parsedErr.details?.map((d: any) => `${d.field}: ${d.issue}`).join('; ') || parsedErr.message || ppBodyText;
-            return res.status(ppRes.status).json({
+          if (!ppRes.ok || !ppData?.id) {
+            const detailMsg =
+              ppData?.details?.map((d: any) => `${d.field || ''}: ${d.issue || d.description || ''}`).join('; ') ||
+              ppData?.message ||
+              ppText;
+            return res.status(ppRes.status >= 400 ? ppRes.status : 502).json({
               success: false,
-              code: parsedErr.name || 'PAYPAL_ORDER_CREATION_FAILED',
-              name: errName,
-              error: `PayPal Order Creation Failed (${ppRes.status}): ${errDetails}`,
-              description: errDetails,
-              suggestedFix: `Ensure API credentials match ${mode.toUpperCase()} environment (${apiBase}) and currency USD is supported.`,
+              code: ppData?.name || 'PAYPAL_ORDER_CREATE_FAILED',
+              error: ppData?.name || 'PAYPAL_ORDER_CREATE_FAILED',
+              message: `PayPal order creation failed (${ppRes.status}): ${detailMsg}`,
             });
           }
 
-          let ppData: { id: string };
-          try {
-            ppData = JSON.parse(ppBodyText);
-          } catch (e) {
-            return res.status(500).json({
-              success: false,
-              code: 'PAYPAL_ORDER_INVALID_JSON',
-              name: 'Invalid Response Format',
-              error: `Invalid JSON returned by PayPal order creation: ${ppBodyText}`,
-              description: ppBodyText,
-              suggestedFix: 'Verify PayPal API base URL and response headers.',
-            });
-          }
-
-          const orderId = ppData.id;
-
-          await savePendingOrderAsync(orderId, {
-            amount,
-            currency: 'USD',
-            planType: planType as 'monthly' | 'quarterly' | 'yearly',
-            country: selectedCountry,
-            provider: 'paypal',
-            createdAt: Date.now(),
-            userId,
-            userEmail,
-          }, 'one_time');
+          const orderId = String(ppData.id);
+          const approveUrl = Array.isArray(ppData?.links)
+            ? ppData.links.find((l: any) => l?.rel === 'approve' || l?.rel === 'payer-action')?.href || null
+            : null;
+          await savePendingOrderAsync(
+            orderId,
+            {
+              amount,
+              currency: 'USD',
+              planType: targetPlan,
+              country: selectedCountry,
+              provider: 'paypal',
+              createdAt: Date.now(),
+              userId: userId!,
+              userEmail,
+            },
+            'one_time'
+          );
 
           return res.json({
             success: true,
             orderId,
+            approveUrl,
+            approvalUrl: approveUrl,
             amount,
             currency: 'USD',
             provider: 'paypal',
-            planType,
+            planType: targetPlan,
             country: selectedCountry,
-            keyId: clientId,
+            customId: userId,
+            invoiceId,
             mode,
           });
         } catch (ppErr: any) {
           console.error('[PayPal Order Creation Exception]:', ppErr);
-          return res.status(ppErr.status || 500).json({
+          return res.status(ppErr?.status || 502).json({
             success: false,
-            code: ppErr.code || 'PAYPAL_ORDER_EXCEPTION',
-            name: ppErr.name || 'PayPal Order Exception',
-            error: ppErr.message || 'PayPal order creation failed',
-            description: ppErr.description || ppErr.message,
-            suggestedFix: ppErr.suggestedFix || 'Inspect server log output for full error trace.',
+            error: ppErr?.code || 'PAYPAL_ORDER_CREATE_FAILED',
+            message: ppErr?.message || 'PayPal order creation failed.',
           });
         }
       }
@@ -7451,8 +8349,8 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
-      const { userId, userEmail } = getEffectiveUser(req);
-      if (!isRealAccountUserId(userId)) {
+      const { userId, userEmail, authenticated } = getEffectiveUser(req);
+      if (!authenticated || !isRealAccountUserId(userId)) {
         return res.status(401).json({
           success: false,
           error: 'ACCOUNT_REQUIRED',
@@ -7473,13 +8371,24 @@ Format cleanly in Markdown with bullet points:
       }
 
       const creds = getPaypalCredentials();
+      const baseOrigin = resolvePublicBaseOrigin(req);
+      const subReturnUrl = sanitizeSameOriginReturnUrl(
+        req.body?.returnUrl,
+        baseOrigin,
+        `${baseOrigin}/?paypal_subscription=success&plan=${planType}`
+      );
+      const subCancelUrl = sanitizeSameOriginReturnUrl(
+        req.body?.cancelUrl,
+        baseOrigin,
+        `${baseOrigin}/?paypal_subscription=cancelled`
+      );
       const subRes = await createPayPalSubscription(
         {
           planType,
           userId: userId!,
           userEmail: isRealNonInternalEmail(userEmail) ? userEmail : undefined,
-          returnUrl: typeof req.body?.returnUrl === 'string' ? req.body.returnUrl : undefined,
-          cancelUrl: typeof req.body?.cancelUrl === 'string' ? req.body.cancelUrl : undefined,
+          returnUrl: subReturnUrl,
+          cancelUrl: subCancelUrl,
         },
         creds
       );
@@ -7509,6 +8418,7 @@ Format cleanly in Markdown with bullet points:
       return res.json({
         success: true,
         subscriptionId: subRes.subscriptionId,
+        approveUrl: subRes.approveUrl || null,
         approvalUrl: subRes.approveUrl || null,
         planId: subRes.planId || null,
         status: subRes.status || 'APPROVAL_PENDING',
@@ -7541,8 +8451,8 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
-      const { userId, userEmail } = getEffectiveUser(req);
-      if (!isRealAccountUserId(userId)) {
+      const { userId, userEmail, authenticated } = getEffectiveUser(req);
+      if (!authenticated || !isRealAccountUserId(userId)) {
         return res.status(401).json({
           success: false,
           error: 'ACCOUNT_REQUIRED',
@@ -7634,32 +8544,37 @@ Format cleanly in Markdown with bullet points:
       }
 
       const clientSubscription = persistResult.subscription || toClientSubscription(canonicalRecord);
-      const db = readDB(userId, userEmail);
-      db.profile.subscription = clientSubscription;
+      const cachedDb = inMemoryDbMap.get(`user_${userId}`);
+      if (cachedDb) {
+        cachedDb.profile.subscription = clientSubscription;
+      }
 
-      recordSubscriptionInLedger({
-        transactionId: canonicalRecord.transactionId,
-        paypalSubscriptionId: subscriptionId,
-        billingPlanId: canonicalRecord.billingPlanId || undefined,
-        payerId: canonicalRecord.payerId || undefined,
-        payerEmail: canonicalRecord.payerEmail || undefined,
-        userId: userId!,
-        userEmail: isRealNonInternalEmail(userEmail) ? userEmail : undefined,
-        plan: resolvedPlan,
-        paymentGateway: 'paypal',
-        amount: canonicalRecord.grossAmount,
-        currency: canonicalRecord.currency,
-        paymentStatus: canonicalRecord.paymentStatus || 'ACTIVE',
-        purchaseDate: canonicalRecord.purchaseDate,
-        startDate: canonicalRecord.startDate || canonicalRecord.purchaseDate,
-        expiryDate: canonicalRecord.expiryDate,
-        nextBillingDate: canonicalRecord.nextBillingDate || undefined,
-        billingCountry: canonicalRecord.billingCountry,
-        verifiedAt: nowIso,
-        status: 'active',
-      });
-
-      writeDB(db, userId, userEmail);
+      if (!isFirestoreAuthoritativeMode()) {
+        const db = readDB(userId, userEmail);
+        db.profile.subscription = clientSubscription;
+        recordSubscriptionInLedger({
+          transactionId: canonicalRecord.transactionId,
+          paypalSubscriptionId: subscriptionId,
+          billingPlanId: canonicalRecord.billingPlanId || undefined,
+          payerId: canonicalRecord.payerId || undefined,
+          payerEmail: canonicalRecord.payerEmail || undefined,
+          userId: userId!,
+          userEmail: isRealNonInternalEmail(userEmail) ? userEmail : undefined,
+          plan: resolvedPlan,
+          paymentGateway: 'paypal',
+          amount: canonicalRecord.grossAmount,
+          currency: canonicalRecord.currency,
+          paymentStatus: canonicalRecord.paymentStatus || 'ACTIVE',
+          purchaseDate: canonicalRecord.purchaseDate,
+          startDate: canonicalRecord.startDate || canonicalRecord.purchaseDate,
+          expiryDate: canonicalRecord.expiryDate,
+          nextBillingDate: canonicalRecord.nextBillingDate || undefined,
+          billingCountry: canonicalRecord.billingCountry,
+          verifiedAt: nowIso,
+          status: 'active',
+        });
+        writeDB(db, userId, userEmail, { preserveSubscription: true });
+      }
       await removePendingOrderAsync(subscriptionId);
 
       return res.json({
@@ -7688,27 +8603,32 @@ Format cleanly in Markdown with bullet points:
         return res.status(400).json({ error: 'Missing required payment details for verification' });
       }
 
+      const reqUser = getEffectiveUser(req);
+      if (!reqUser.authenticated || !isRealAccountUserId(reqUser.userId)) {
+        return res.status(401).json({
+          error: 'ACCOUNT_REQUIRED',
+          message: 'Please sign in to your Study Planner account before verifying payment.',
+        });
+      }
+
       const transactionIdentifier = paymentId || orderId;
 
       // Idempotent duplicate check: return confirmed subscription if this same authenticated user already activated this payment
       if (verifiedPayments.has(transactionIdentifier)) {
-        const reqUserCheck = getEffectiveUser(req);
-        if (isRealAccountUserId(reqUserCheck.userId)) {
-          const existingAuth = await resolveAuthoritativeSubscriptionAsync(reqUserCheck.userId, reqUserCheck.userEmail, 'US');
-          const existingTx = String(existingAuth.record?.transactionId || existingAuth.subscription?.transactionId || '').trim();
-          const existingOrder = String(existingAuth.record?.orderId || existingAuth.subscription?.orderId || '').trim();
-          if (
-            existingAuth.hasActiveSubscription &&
-            (existingTx === transactionIdentifier || existingOrder === orderId)
-          ) {
-            return res.json({
-              success: true,
-              duplicate: true,
-              message: 'Payment already verified! Your Study Planner Premium subscription is active.',
-              subscription: existingAuth.subscription,
-              persistentStoreConfigured: existingAuth.persistentStoreConfigured,
-            });
-          }
+        const existingAuth = await resolveAuthoritativeSubscriptionAsync(reqUser.userId, reqUser.userEmail, 'US');
+        const existingTx = String(existingAuth.record?.transactionId || existingAuth.subscription?.transactionId || '').trim();
+        const existingOrder = String(existingAuth.record?.orderId || existingAuth.subscription?.orderId || '').trim();
+        if (
+          existingAuth.hasActiveSubscription &&
+          (existingTx === transactionIdentifier || existingOrder === orderId)
+        ) {
+          return res.json({
+            success: true,
+            duplicate: true,
+            message: 'Payment already verified! Your Study Planner Premium subscription is active.',
+            subscription: existingAuth.subscription,
+            persistentStoreConfigured: existingAuth.persistentStoreConfigured,
+          });
         }
         return res.status(400).json({
           error: 'DUPLICATE_PAYMENT',
@@ -7851,10 +8771,12 @@ Format cleanly in Markdown with bullet points:
                 },
               });
               if (checkOrderRes.ok) {
-                const checkData = await checkOrderRes.json();
-                if (checkData.status === 'COMPLETED') {
-                  captureData = checkData;
-                }
+                try {
+                  const checkData = JSON.parse(await checkOrderRes.text());
+                  if (checkData?.status === 'COMPLETED') {
+                    captureData = checkData;
+                  }
+                } catch {}
               }
             }
 
@@ -7896,6 +8818,24 @@ Format cleanly in Markdown with bullet points:
           const capturedVal = parseFloat(captureItem?.amount?.value || unit?.amount?.value || '0');
           const capturedCurrency = String(captureItem?.amount?.currency_code || unit?.amount?.currency_code || 'USD').toUpperCase();
           const ppTransactionId = captureItem?.id || captureData.id;
+          const capturedCustomUserId = String(
+            captureItem?.custom_id ||
+            unit?.custom_id ||
+            extractPayPalUserIdFromInvoiceId(captureItem?.invoice_id || unit?.invoice_id) ||
+            ''
+          ).trim();
+
+          if (capturedCustomUserId && isRealAccountUserId(capturedCustomUserId)) {
+            if (capturedCustomUserId !== reqUser.userId) {
+              return res.status(403).json({
+                error: 'OWNERSHIP_MISMATCH',
+                message: 'This PayPal payment is bound to a different Study Planner account.',
+              });
+            }
+            if (!isRealAccountUserId(originalOrder.userId)) {
+              originalOrder.userId = capturedCustomUserId;
+            }
+          }
 
           if (ppTransactionId) {
             finalTransactionId = ppTransactionId;
@@ -7941,22 +8881,11 @@ Format cleanly in Markdown with bullet points:
         verifiedPayments.add(transactionIdentifier);
       }
 
-      // Account-level identity verification
-      const reqUser = getEffectiveUser(req);
-      const effectiveUserId = isRealAccountUserId(reqUser.userId)
-        ? reqUser.userId
-        : (isRealAccountUserId(originalOrder.userId) ? originalOrder.userId : '');
+      // Account-level identity verification (authenticated reqUser already required above)
+      const effectiveUserId = reqUser.userId;
       const effectiveUserEmail = reqUser.userEmail || originalOrder.userEmail;
 
-      if (!isRealAccountUserId(effectiveUserId)) {
-        return res.status(401).json({
-          error: 'ACCOUNT_REQUIRED',
-          message: 'A verified Study Planner account is required to associate and activate your Premium subscription.',
-        });
-      }
-
       if (
-        isRealAccountUserId(reqUser.userId) &&
         isRealAccountUserId(originalOrder.userId) &&
         reqUser.userId !== originalOrder.userId
       ) {
@@ -8020,31 +8949,35 @@ Format cleanly in Markdown with bullet points:
       }
 
       const clientSubscription = persistResult.subscription || toClientSubscription(canonicalRecord);
-      db.profile.subscription = clientSubscription;
+      const cachedDb = inMemoryDbMap.get(`user_${effectiveUserId}`);
+      if (cachedDb) {
+        cachedDb.profile.subscription = clientSubscription;
+      }
 
-      // Record in local fallback subscriptions ledger as well
-      recordSubscriptionInLedger({
-        transactionId: finalTransactionId,
-        orderId,
-        captureId: capturedCaptureId || undefined,
-        payerId: capturedPayerId || undefined,
-        payerEmail: capturedPayerEmail || undefined,
-        userId: effectiveUserId,
-        userEmail: isRealNonInternalEmail(effectiveUserEmail) ? effectiveUserEmail : undefined,
-        plan: originalOrder.planType,
-        paymentGateway: originalOrder.provider,
-        amount: originalOrder.amount,
-        currency: originalOrder.currency,
-        paymentStatus: canonicalRecord.paymentStatus || 'COMPLETED',
-        purchaseDate: purchaseDate.toISOString(),
-        startDate: purchaseDate.toISOString(),
-        expiryDate: expiryDate.toISOString(),
-        billingCountry: originalOrder.country,
-        verifiedAt: nowIso,
-        status: 'active',
-      });
-
-      writeDB(db, effectiveUserId, effectiveUserEmail);
+      if (!isFirestoreAuthoritativeMode()) {
+        db.profile.subscription = clientSubscription;
+        recordSubscriptionInLedger({
+          transactionId: finalTransactionId,
+          orderId,
+          captureId: capturedCaptureId || undefined,
+          payerId: capturedPayerId || undefined,
+          payerEmail: capturedPayerEmail || undefined,
+          userId: effectiveUserId,
+          userEmail: isRealNonInternalEmail(effectiveUserEmail) ? effectiveUserEmail : undefined,
+          plan: originalOrder.planType,
+          paymentGateway: originalOrder.provider,
+          amount: originalOrder.amount,
+          currency: originalOrder.currency,
+          paymentStatus: canonicalRecord.paymentStatus || 'COMPLETED',
+          purchaseDate: purchaseDate.toISOString(),
+          startDate: purchaseDate.toISOString(),
+          expiryDate: expiryDate.toISOString(),
+          billingCountry: originalOrder.country,
+          verifiedAt: nowIso,
+          status: 'active',
+        });
+        writeDB(db, effectiveUserId, effectiveUserEmail, { preserveSubscription: true });
+      }
       await removePendingOrderAsync(orderId); // Clean up cache from Firestore, disk, and memory
 
       res.json({
@@ -8059,15 +8992,45 @@ Format cleanly in Markdown with bullet points:
     }
   });
 
-  // Authoritative Account Entitlement Query Endpoint (Persistent Firestore first, ledger fallback)
+  // Authoritative Account Entitlement Query Endpoint (Persistent Firestore first, safe on temporary outages)
   app.get('/api/subscription/account-status', async (req, res) => {
+    const authSecretConfigured = isAuthSecretConfigured();
     try {
-      const { userId, userEmail } = getEffectiveUser(req);
+      const preCtx = (req as any).userContext as EffectiveUserResult | undefined;
+      if (preCtx?.dbUnavailable) {
+        return res.status(503).json({
+          verified: false,
+          verificationUnavailable: true,
+          unavailable: true,
+          persistentStoreConfigured: getPersistentStoreStatus().configured,
+          authSecretConfigured,
+          hasActiveSubscription: false,
+          subscription: null,
+          message: 'Subscription verification service is temporarily unavailable. Your cached status will be preserved.',
+        });
+      }
+
+      const { userId, userEmail, dbUnavailable } = getEffectiveUser(req);
+      if (dbUnavailable) {
+        return res.status(503).json({
+          verified: false,
+          verificationUnavailable: true,
+          unavailable: true,
+          persistentStoreConfigured: getPersistentStoreStatus().configured,
+          authSecretConfigured,
+          hasActiveSubscription: false,
+          subscription: null,
+          message: 'Subscription verification service is temporarily unavailable. Your cached status will be preserved.',
+        });
+      }
+
       if (!isRealAccountUserId(userId) && !isRealNonInternalEmail(userEmail)) {
         return res.json({
           verified: true,
           verificationUnavailable: false,
+          unavailable: false,
           persistentStoreConfigured: getPersistentStoreStatus().configured,
+          authSecretConfigured,
           hasActiveSubscription: false,
           subscription: null,
         });
@@ -8078,7 +9041,9 @@ Format cleanly in Markdown with bullet points:
         return res.json({
           verified: false,
           verificationUnavailable: true,
+          unavailable: true,
           persistentStoreConfigured: authSub.persistentStoreConfigured,
+          authSecretConfigured,
           hasActiveSubscription: false,
           subscription: null,
           message: 'Subscription verification service is temporarily unavailable. Your cached status will be preserved.',
@@ -8089,7 +9054,9 @@ Format cleanly in Markdown with bullet points:
         return res.json({
           verified: true,
           verificationUnavailable: false,
+          unavailable: false,
           persistentStoreConfigured: authSub.persistentStoreConfigured,
+          authSecretConfigured,
           hasActiveSubscription: true,
           subscription: authSub.subscription,
         });
@@ -8098,15 +9065,20 @@ Format cleanly in Markdown with bullet points:
       return res.json({
         verified: true,
         verificationUnavailable: false,
+        unavailable: false,
         persistentStoreConfigured: authSub.persistentStoreConfigured,
+        authSecretConfigured,
         hasActiveSubscription: false,
         subscription: authSub.subscription.subscriptionStatus === 'free' ? null : authSub.subscription,
       });
     } catch (err: any) {
       console.error('Error querying account subscription status:', err);
-      res.status(500).json({
+      res.status(503).json({
         verified: false,
         verificationUnavailable: true,
+        unavailable: true,
+        persistentStoreConfigured: getPersistentStoreStatus().configured,
+        authSecretConfigured,
         error: 'Failed to query account subscription status',
       });
     }
@@ -8166,9 +9138,15 @@ Format cleanly in Markdown with bullet points:
     });
 
     const subscription = persistRes.subscription || toClientSubscription(canonical);
-    const db = readDB(userId, userEmail);
-    db.profile.subscription = subscription;
-    writeDB(db, userId, userEmail);
+    const cachedDb = inMemoryDbMap.get(`user_${userId}`);
+    if (cachedDb) {
+      cachedDb.profile.subscription = subscription;
+    }
+    if (!isFirestoreAuthoritativeMode()) {
+      const db = readDB(userId, userEmail);
+      db.profile.subscription = subscription;
+      writeDB(db, userId, userEmail, { preserveSubscription: true });
+    }
 
     return {
       ok: true,
@@ -8337,9 +9315,18 @@ Format cleanly in Markdown with bullet points:
       });
     }
     if (existingAuth.hasActiveSubscription && existingAuth.record) {
-      const db = readDB(userId, normalizedEmail);
-      db.profile.subscription = existingAuth.subscription;
-      writeDB(db, userId, normalizedEmail);
+      const cachedDb = inMemoryDbMap.get(`user_${userId}`);
+      if (cachedDb) {
+        cachedDb.profile.subscription = existingAuth.subscription;
+      }
+      const subAdapter = getActiveSubscriptionAdapter();
+      if (subAdapter.isConfigured) {
+        await subAdapter.mergeWorkspaceSubscription(userId, existingAuth.subscription);
+      } else if (!isFirestoreAuthoritativeMode()) {
+        const db = readDB(userId, normalizedEmail);
+        db.profile.subscription = existingAuth.subscription;
+        writeDB(db, userId, normalizedEmail, { preserveSubscription: true });
+      }
       return res.json({
         success: true,
         duplicate: true,
@@ -8700,7 +9687,9 @@ Format cleanly in Markdown with bullet points:
       const mode = typeof req.body?.mode === 'string' ? req.body.mode.trim().toLowerCase() : 'id';
       const rawProvider = typeof req.body?.provider === 'string' ? req.body.provider.trim().toLowerCase() : 'auto';
       const requestedProvider: 'auto' | 'paypal' | 'razorpay' | 'microsoft_store' =
-        rawProvider === 'paypal' || rawProvider === 'razorpay' || rawProvider === 'microsoft_store'
+        rawProvider === 'paypal' ||
+        rawProvider === 'razorpay' ||
+        rawProvider === 'microsoft_store'
           ? rawProvider
           : 'auto';
 
@@ -8719,7 +9708,8 @@ Format cleanly in Markdown with bullet points:
       if (!rawId || typeof rawId !== 'string' || !rawId.trim()) {
         return res.status(400).json({
           error: 'ID_REQUIRED',
-          message: 'Please enter a PayPal Transaction/Order/Subscription ID, Razorpay Payment/Order/Subscription ID, or use Check Purchases by Email.',
+          message:
+            'Please enter your PayPal Transaction/Order/Subscription ID or Razorpay Payment/Subscription ID, or use Check Purchases by Email.',
         });
       }
 
@@ -8769,9 +9759,18 @@ Format cleanly in Markdown with bullet points:
             return res.status(400).json(errInfo);
           }
 
-          const db = readDB(userId, userEmail);
-          db.profile.subscription = ownedAuth.subscription;
-          writeDB(db, userId, userEmail);
+          const cachedDb = inMemoryDbMap.get(`user_${userId}`);
+          if (cachedDb) {
+            cachedDb.profile.subscription = ownedAuth.subscription;
+          }
+          const subAdapter = getActiveSubscriptionAdapter();
+          if (subAdapter.isConfigured) {
+            await subAdapter.mergeWorkspaceSubscription(userId, ownedAuth.subscription);
+          } else if (!isFirestoreAuthoritativeMode()) {
+            const db = readDB(userId, userEmail);
+            db.profile.subscription = ownedAuth.subscription;
+            writeDB(db, userId, userEmail, { preserveSubscription: true });
+          }
           return res.json({
             success: true,
             duplicate: true,
@@ -8959,14 +9958,14 @@ Format cleanly in Markdown with bullet points:
         }
       }
 
-      // 4. Provider-specific verification for PayPal & Razorpay (never assumes a single provider purely from ID format when provider === 'auto')
-      const looksLikeRazorpay = /^(pay_|order_|sub_)/i.test(cleanId);
+      // 4. Provider-specific verification for PayPal & Razorpay
+      const isRazorpayFormat = /^(pay_|order_|sub_)/i.test(cleanId);
       const providersToCheck: Array<'paypal' | 'razorpay'> =
         requestedProvider === 'paypal'
           ? ['paypal']
           : requestedProvider === 'razorpay'
           ? ['razorpay']
-          : looksLikeRazorpay
+          : isRazorpayFormat
           ? ['razorpay', 'paypal']
           : ['paypal', 'razorpay'];
 
@@ -9130,7 +10129,7 @@ Format cleanly in Markdown with bullet points:
       return res.status(404).json({
         error: 'PAYMENT_NOT_FOUND',
         message:
-          'Payment ID not found. Please double-check your PayPal Transaction/Order/Subscription ID or Razorpay Payment/Order/Subscription ID, and confirm the matching payment provider is selected.',
+          'Payment ID not found. Please double-check your PayPal Transaction/Order/Subscription ID or Razorpay Payment/Subscription ID (pay_.../sub_...), and confirm the matching payment provider is selected.',
       });
     } catch (err: any) {
       console.error('[Restore Subscription Error]:', err);
@@ -9181,9 +10180,18 @@ Format cleanly in Markdown with bullet points:
         });
       }
 
-      const db = readDB(effectiveUserId, effectiveUserEmail);
-      db.profile.subscription = authSub.subscription;
-      writeDB(db, effectiveUserId, effectiveUserEmail);
+      const cachedDb = inMemoryDbMap.get(`user_${effectiveUserId}`);
+      if (cachedDb) {
+        cachedDb.profile.subscription = authSub.subscription;
+      }
+      const subAdapter = getActiveSubscriptionAdapter();
+      if (subAdapter.isConfigured) {
+        await subAdapter.mergeWorkspaceSubscription(effectiveUserId, authSub.subscription);
+      } else if (!isFirestoreAuthoritativeMode()) {
+        const db = readDB(effectiveUserId, effectiveUserEmail);
+        db.profile.subscription = authSub.subscription;
+        writeDB(db, effectiveUserId, effectiveUserEmail, { preserveSubscription: true });
+      }
 
       res.json({ success: true, subscription: authSub.subscription });
     } catch (err: any) {
@@ -9720,6 +10728,13 @@ Format cleanly in Markdown with bullet points:
       }
 
       const creds = getPaypalCredentials();
+      if (!creds.clientId || !creds.clientSecret) {
+        return res.status(503).json({
+          error: 'PAYPAL_NOT_CONFIGURED',
+          message: 'PayPal API credentials are not configured on the server.',
+        });
+      }
+
       const sigResult = await verifyPayPalWebhookSignature(req.headers as Record<string, string | string[] | undefined>, event, creds);
       if (!sigResult.verified) {
         const platform = getActivePlatformAdapter();
@@ -9742,14 +10757,15 @@ Format cleanly in Markdown with bullet points:
             })
             .catch(() => {});
         }
-        const statusCode = sigResult.code === 'WEBHOOK_NOT_CONFIGURED' || sigResult.code === 'PAYPAL_UNAVAILABLE' ? 503 : 401;
+        const statusCode = sigResult.code === 'PAYPAL_UNAVAILABLE' || sigResult.code === 'PAYPAL_NOT_CONFIGURED' ? 503 : 401;
         return res.status(statusCode).json({
           error: sigResult.code || 'INVALID_WEBHOOK_SIGNATURE',
-          message: sigResult.message || 'PayPal webhook signature verification failed.',
+          message: sigResult.message || 'PayPal webhook verification failed.',
         });
       }
 
-      const result = await processPayPalWebhookEvent(event, creds);
+      const authoritativeEvent = sigResult.verifiedEvent || event;
+      const result = await processPayPalWebhookEvent(authoritativeEvent, creds);
 
       // Best-effort sync to local legacy ledger when running in non-serverless local dev
       if (!isServerless && result.updated && result.record && !result.duplicate && !result.ignoredStale) {
@@ -9781,6 +10797,7 @@ Format cleanly in Markdown with bullet points:
 
       return res.json({
         received: true,
+        verificationMethod: sigResult.verificationMethod,
         eventId: result.eventId,
         eventType: result.eventType,
         handled: Boolean(result.updated),
@@ -9873,6 +10890,7 @@ Format cleanly in Markdown with bullet points:
 
       return res.json({
         received: true,
+        verificationMethod: sigResult.verificationMethod,
         eventId: result.eventId,
         eventType: result.eventType,
         handled: Boolean(result.updated),
@@ -9999,19 +11017,26 @@ Format cleanly in Markdown with bullet points:
   });
 
   // Manual Reset to default state (preserves authoritative subscription)
-  app.post('/api/reset', (req, res) => {
+  app.post('/api/reset', async (req, res) => {
     try {
       const reqUser = getEffectiveUser(req);
-      const defaultState = getInitialDatabaseState();
-      defaultState.profile.subscription = resolveAuthoritativeSubscription(
-        reqUser.userId,
-        reqUser.userEmail,
-        'US'
-      );
-      writeDB(defaultState, reqUser.userId, reqUser.userEmail);
+      const authSub = await resolveAuthoritativeSubscriptionAsync(reqUser.userId, reqUser.userEmail, 'US');
+      if (authSub.unavailable) {
+        return res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Temporary database outage.' });
+      }
+      const defaultState = createDefaultWorkspaceState(reqUser.userId, reqUser.userEmail);
+      defaultState.profile.subscription = authSub.subscription;
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(reqUser.userId)) {
+        await flushPendingWorkspaceWrite(reqUser.userId);
+        await platform.saveWorkspace(reqUser.userId, { ...defaultState, updatedAt: new Date().toISOString() });
+        inMemoryDbMap.set(`user_${reqUser.userId}`, defaultState);
+      } else {
+        writeDB(defaultState, reqUser.userId, reqUser.userEmail, { preserveSubscription: true });
+      }
       res.json({ success: true, state: defaultState });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to reset state' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to reset state' });
     }
   });
 
@@ -10061,7 +11086,7 @@ Format cleanly in Markdown with bullet points:
    * - Logs any ambiguous/un-ledgered transactions for manual verification.
    */
   export function repairPollutedSubscriptions() {
-    if (isServerless) return { repairedFiles: [], flaggedForManualVerification: [], verifiedActiveSubscribers: [] };
+    if (isFirestoreAuthoritativeMode()) return { repairedFiles: [], flaggedForManualVerification: [], verifiedActiveSubscribers: [] };
     const repairedFiles: Array<{ file: string; userId: string; email: string; previousTx: string | null; newStatus: string }> = [];
     const flaggedForManualVerification: Array<{ source: string; userId?: string; email?: string; transactionId: string; reason: string }> = [];
     const verifiedActiveSubscribers: Array<{ userId?: string; email?: string; transactionId: string; plan: string; gateway: string; expiryDate: string }> = [];
@@ -10181,6 +11206,8 @@ Format cleanly in Markdown with bullet points:
     inMemoryDbMap.clear();
     inMemoryUsersList = [];
     inMemorySessionsMap.clear();
+    pairingSessions.clear();
+    pendingWorkspaceWrites.clear();
     revokedTokenHashes.clear();
     authAttemptsMap.clear();
     pendingOrders.clear();
@@ -10190,6 +11217,9 @@ Format cleanly in Markdown with bullet points:
   export default app;
 
   async function startStandaloneServer() {
+    if (isProductionRuntime() && process.env.STUDYPLANNER_ALLOW_TEST_ADAPTER !== '1') {
+      assertProductionStartupConfiguration();
+    }
     repairPollutedSubscriptions();
     // Vite Integration & Production Static Asset Serving
     if (process.env.NODE_ENV !== 'production') {

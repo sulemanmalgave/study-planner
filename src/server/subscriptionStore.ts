@@ -1,7 +1,13 @@
 import crypto from 'crypto';
 import type { Firestore } from 'firebase-admin/firestore';
 import type { Subscription } from '../types.js';
-import { getSharedAdminFirestore, getPlatformDatabaseId, stripUndefinedDeep } from './firestorePersistence.js';
+import {
+  getSharedAdminFirestore,
+  getPlatformDatabaseId,
+  stripUndefinedDeep,
+  isProductionRuntime,
+  createDefaultWorkspaceState,
+} from './firestorePersistence.js';
 
 export type CanonicalSubscriptionStatus =
   | 'active'
@@ -164,29 +170,36 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
   const databaseId = getConfiguredDatabaseId();
 
   if (!db) {
+    const failNotConfigured = () => {
+      throw new Error('PERSISTENT_STORE_NOT_CONFIGURED: Cloud Firestore is required in production.');
+    };
     return {
       isConfigured: false,
       databaseId,
       async getSubscriptionByUserId() {
+        if (isProductionRuntime()) failNotConfigured();
         return null;
       },
       async findSubscriptionByEmail() {
+        if (isProductionRuntime()) failNotConfigured();
         return null;
       },
       async findTransactionLock() {
+        if (isProductionRuntime()) failNotConfigured();
         return null;
       },
       async findTransactionLockByEmail() {
+        if (isProductionRuntime()) failNotConfigured();
         return null;
       },
       async saveSubscription() {
-        // Not configured
+        if (isProductionRuntime()) failNotConfigured();
       },
       async saveTransactionLock() {
-        // Not configured
+        if (isProductionRuntime()) failNotConfigured();
       },
       async mergeWorkspaceSubscription() {
-        // Not configured
+        if (isProductionRuntime()) failNotConfigured();
       },
     };
   }
@@ -223,7 +236,13 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
         return direct.data() as PaymentTransactionLockRecord;
       }
 
-      const fields: Array<'orderId' | 'captureId' | 'paypalSubscriptionId' | 'razorpaySubscriptionId' | 'subscriptionId'> = [
+      const fields: Array<
+        | 'orderId'
+        | 'captureId'
+        | 'paypalSubscriptionId'
+        | 'razorpaySubscriptionId'
+        | 'subscriptionId'
+      > = [
         'orderId',
         'captureId',
         'paypalSubscriptionId',
@@ -271,18 +290,30 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
         .set(stripUndefinedDeep(lock), { merge: true });
     },
     async mergeWorkspaceSubscription(userId: string, clientSub: Subscription): Promise<void> {
-      // Strictly non-destructive merge: ONLY updates profile.subscription without touching any study collections.
-      await db
-        .collection(WORKSPACES_COLLECTION)
-        .doc(sanitizeIdForDoc(userId))
-        .set(
-          stripUndefinedDeep({
-            profile: {
-              subscription: clientSub,
-            },
-          }),
-          { merge: true }
-        );
+      // Strictly non-destructive transactional merge: initializes default workspace if missing,
+      // or merges ONLY profile.subscription without touching any existing study collections.
+      const wsRef = db.collection(WORKSPACES_COLLECTION).doc(sanitizeIdForDoc(userId));
+      const nowIso = new Date().toISOString();
+      await db.runTransaction(async (tx) => {
+        const wsSnap = await tx.get(wsRef);
+        if (!wsSnap.exists) {
+          const base = createDefaultWorkspaceState(userId, '');
+          base.profile.subscription = clientSub;
+          base.updatedAt = nowIso;
+          tx.set(wsRef, stripUndefinedDeep(base), { merge: true });
+        } else {
+          tx.set(
+            wsRef,
+            stripUndefinedDeep({
+              profile: {
+                subscription: clientSub,
+              },
+              updatedAt: nowIso,
+            }),
+            { merge: true }
+          );
+        }
+      });
     },
     async findByProviderCustomerId(customerId: string) {
       const clean = customerId.trim();
@@ -337,10 +368,24 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
         const primaryLockRef = db.collection(TRANSACTIONS_COLLECTION).doc(sanitizeIdForDoc(lock.transactionId));
         const subRef = db.collection(SUBSCRIPTIONS_COLLECTION).doc(sanitizeIdForDoc(record.userId));
         const wsRef = db.collection(WORKSPACES_COLLECTION).doc(sanitizeIdForDoc(record.userId));
+        // Firestore requires all reads inside a transaction before any writes
+        const wsSnap = await tx.get(wsRef);
+        const nowIso = new Date().toISOString();
 
         tx.set(primaryLockRef, stripUndefinedDeep(lock), { merge: true });
         tx.set(subRef, stripUndefinedDeep(record), { merge: true });
-        tx.set(wsRef, stripUndefinedDeep({ profile: { subscription: clientSub } }), { merge: true });
+        if (!wsSnap.exists) {
+          const base = createDefaultWorkspaceState(record.userId, record.userEmail || '');
+          base.profile.subscription = clientSub;
+          base.updatedAt = nowIso;
+          tx.set(wsRef, stripUndefinedDeep(base), { merge: true });
+        } else {
+          tx.set(
+            wsRef,
+            stripUndefinedDeep({ profile: { subscription: clientSub }, updatedAt: nowIso }),
+            { merge: true }
+          );
+        }
         return { committed: true };
       });
     },
@@ -378,11 +423,12 @@ export interface MemorySubscriptionAdapter extends PersistentSubscriptionAdapter
  * In-memory staging adapter for automated verification without touching live Firebase or production JSON files.
  */
 export function createMemorySubscriptionAdapter(
-  databaseId: string = DEFAULT_DATABASE_ID
+  databaseId: string = DEFAULT_DATABASE_ID,
+  options?: { sharedWorkspaces?: Map<string, Record<string, any>> }
 ): MemorySubscriptionAdapter {
   const subscriptions = new Map<string, CanonicalSubscriptionRecord>();
   const transactions = new Map<string, PaymentTransactionLockRecord>();
-  const workspaces = new Map<string, Record<string, any>>();
+  const workspaces = options?.sharedWorkspaces || new Map<string, Record<string, any>>();
   let unavailable = false;
 
   const ensureAvailable = () => {
@@ -461,13 +507,14 @@ export function createMemorySubscriptionAdapter(
     async mergeWorkspaceSubscription(userId: string, clientSub: Subscription) {
       ensureAvailable();
       const key = userId.trim();
-      const existing = workspaces.get(key) || {};
+      const existing = workspaces.get(key) || createDefaultWorkspaceState(userId, '');
       workspaces.set(key, {
         ...existing,
         profile: {
           ...(existing.profile || {}),
           subscription: { ...clientSub },
         },
+        updatedAt: new Date().toISOString(),
       });
     },
     async findByProviderCustomerId(customerId: string) {
@@ -523,13 +570,14 @@ export function createMemorySubscriptionAdapter(
       transactions.set(lock.transactionId.trim(), { ...lock });
       subscriptions.set(record.userId.trim(), { ...record });
       const key = record.userId.trim();
-      const existingWs = workspaces.get(key) || {};
+      const existingWs = workspaces.get(key) || createDefaultWorkspaceState(record.userId, record.userEmail || '');
       workspaces.set(key, {
         ...existingWs,
         profile: {
           ...(existingWs.profile || {}),
           subscription: { ...clientSub },
         },
+        updatedAt: new Date().toISOString(),
       });
       return { committed: true };
     },
@@ -669,11 +717,17 @@ export function toClientSubscription(
     paymentProvider: record.paymentGateway,
     billingType:
       record.billingType ||
-      (record.paypalSubscriptionId || record.razorpaySubscriptionId ? 'recurring' : 'one_time'),
+      (record.paypalSubscriptionId || record.razorpaySubscriptionId
+        ? 'recurring'
+        : 'one_time'),
     providerMode: record.providerMode || null,
     transactionId: record.transactionId,
     paymentId: record.transactionId,
-    subscriptionId: record.paypalSubscriptionId || record.razorpaySubscriptionId || record.subscriptionId || null,
+    subscriptionId:
+      record.paypalSubscriptionId ||
+      record.razorpaySubscriptionId ||
+      record.subscriptionId ||
+      null,
     paypalSubscriptionId: record.paypalSubscriptionId || null,
     razorpaySubscriptionId: record.razorpaySubscriptionId || null,
     microsoftStoreTransactionId: record.microsoftStoreTransactionId || null,
@@ -744,8 +798,8 @@ export async function getAuthoritativeSubscription(
         };
       }
 
-      // If Firestore has no record yet, check verified local fallback strictly scoped to this user
-      if (localFallbackRecord && !isSimulatedRecord(localFallbackRecord)) {
+      // If Firestore has no record yet, check verified local fallback strictly outside production
+      if (!isProductionRuntime() && localFallbackRecord && !isSimulatedRecord(localFallbackRecord)) {
         const fallbackMatches =
           (cleanUserId && localFallbackRecord.userId === cleanUserId) ||
           (isRealEmail && (localFallbackRecord.userEmail || '').toLowerCase() === cleanEmail);
@@ -783,6 +837,17 @@ export async function getAuthoritativeSubscription(
     }
   }
 
+  if (isProductionRuntime()) {
+    return {
+      record: null,
+      subscription: null,
+      hasActiveSubscription: false,
+      verified: false,
+      unavailable: true,
+      persistentStoreConfigured: false,
+    };
+  }
+
   // Persistent Firestore not configured in this environment (e.g., local dev without service account)
   if (localFallbackRecord && !isSimulatedRecord(localFallbackRecord)) {
     const sub = toClientSubscription(localFallbackRecord, nowMs);
@@ -811,7 +876,7 @@ export async function findPaymentTransactionLock(
 ): Promise<{ lock: PaymentTransactionLockRecord | null; unavailable: boolean }> {
   const adapter = getActiveSubscriptionAdapter();
   if (!adapter.isConfigured) {
-    return { lock: null, unavailable: false };
+    return { lock: null, unavailable: isProductionRuntime() };
   }
   try {
     const lock = await adapter.findTransactionLock(identifier);
@@ -830,7 +895,11 @@ export async function findSubscriptionOrTransactionByEmail(email: string): Promi
   const adapter = getActiveSubscriptionAdapter();
   const cleanEmail = (email || '').trim().toLowerCase();
   if (!adapter.isConfigured || !cleanEmail || !cleanEmail.includes('@')) {
-    return { record: null, transactionLock: null, unavailable: false };
+    return {
+      record: null,
+      transactionLock: null,
+      unavailable: !adapter.isConfigured && isProductionRuntime(),
+    };
   }
   try {
     const [record, transactionLock] = await Promise.all([
@@ -861,6 +930,13 @@ export async function saveVerifiedEntitlement(
   const nowIso = new Date(nowMs).toISOString();
 
   if (!adapter.isConfigured) {
+    if (isProductionRuntime()) {
+      return {
+        ok: false,
+        code: 'STORE_UNAVAILABLE',
+        message: 'Cloud Firestore persistent store is required in production.',
+      };
+    }
     const clientSub = toClientSubscription(incomingRecord, nowMs);
     return {
       ok: true,

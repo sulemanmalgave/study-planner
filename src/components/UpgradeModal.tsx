@@ -13,7 +13,9 @@ import {
   CheckCircle2, 
   Calendar, 
   Hash, 
-  Globe 
+  Globe,
+  Mail,
+  RefreshCw
 } from 'lucide-react';
 import { Subscription, UserProfile } from '../types';
 import { 
@@ -55,6 +57,20 @@ declare global {
     paypal?: any;
   }
 }
+
+const SUPPORT_EMAIL = 'sulemanmalgave1@gmail.com';
+
+const buildSupportMailto = (userId?: string, userEmail?: string) => {
+  const subject = encodeURIComponent('Study Planner Premium Support');
+  const lines = [
+    'Hello Study Planner Support,',
+    '',
+    userId ? `Account ID: ${userId}` : 'Account ID: (not signed in)',
+    userEmail ? `Account Email: ${userEmail}` : '',
+    'Issue / Question:',
+  ].filter(Boolean);
+  return `mailto:${SUPPORT_EMAIL}?subject=${subject}&body=${encodeURIComponent(lines.join('\n'))}`;
+};
 
 // Helper function to safely fetch API JSON responses
 const safeFetchJson = async (url: string, options?: RequestInit) => {
@@ -131,39 +147,20 @@ export default function UpgradeModal({
   const [isLoading, setIsLoading] = useState<boolean>(false);
   const [error, setError] = useState<string | null>(null);
   const [paymentSuccessMessage, setPaymentSuccessMessage] = useState<string | null>(null);
+  const envFallbackPayPalClientId =
+    typeof import.meta !== 'undefined' && import.meta.env?.VITE_PAYPAL_CLIENT_ID
+      ? String(import.meta.env.VITE_PAYPAL_CLIENT_ID).trim()
+      : '';
   const [serverSubscription, setServerSubscription] = useState<Subscription | null>(null);
-  const [paypalClientId, setPaypalClientId] = useState<string | null>(null);
-  const [isPaypalSdkReady, setIsPaypalSdkReady] = useState<boolean>(false);
-
-  // Refs for tracking DOM elements, active PayPal button instance, and current checkout params
-  const paypalContainerRef = useRef<HTMLDivElement>(null);
-  const activePayPalButtonsRef = useRef<any>(null);
-  const authUserRef = useRef(authUser);
-  authUserRef.current = authUser;
-  const billingCountryRef = useRef(billingCountry);
-  billingCountryRef.current = billingCountry;
-  const languageRef = useRef(language);
-  languageRef.current = language;
-  const onSuccessRef = useRef(onSuccess);
-  onSuccessRef.current = onSuccess;
-
-  // Global handler to catch PayPal SDK v5 detached DOM container events cleanly
-  useEffect(() => {
-    const handleUnhandledRejection = (event: PromiseRejectionEvent) => {
-      const reason = event?.reason?.message || String(event?.reason || '');
-      if (
-        reason.includes('Detected container element removed from DOM') || 
-        reason.includes('paypal_js_sdk') ||
-        reason.includes('zoid')
-      ) {
-        event.preventDefault();
-      }
-    };
-    window.addEventListener('unhandledrejection', handleUnhandledRejection);
-    return () => {
-      window.removeEventListener('unhandledrejection', handleUnhandledRejection);
-    };
-  }, []);
+  const [paypalClientId, setPaypalClientId] = useState<string>(envFallbackPayPalClientId);
+  const [paypalMode, setPaypalMode] = useState<string>('live');
+  const [paypalRecurringAvailable, setPaypalRecurringAvailable] = useState<boolean>(false);
+  const [isPayPalConfigLoading, setIsPayPalConfigLoading] = useState<boolean>(false);
+  const [paypalConfigError, setPaypalConfigError] = useState<string | null>(null);
+  const [paypalRetryNonce, setPaypalRetryNonce] = useState<number>(0);
+  const [isPayPalSdkReady, setIsPayPalSdkReady] = useState<boolean>(false);
+  const [paypalSdkError, setPaypalSdkError] = useState<string | null>(null);
+  const paypalContainerRef = useRef<HTMLDivElement | null>(null);
 
   const activeUid = authUser?.userId || authUser?.uid;
   // Strictly user-scoped entitlement evaluation (never reads another user's local entitlement)
@@ -217,18 +214,6 @@ export default function UpgradeModal({
           setBillingCountry(detected);
         });
       }
-
-      // Fetch public payment configuration (PayPal client ID, etc.)
-      fetch('/api/subscription/config')
-        .then(res => res.json())
-        .then(cfg => {
-          if (cfg?.paypalClientId) {
-            setPaypalClientId(cfg.paypalClientId);
-          }
-        })
-        .catch(err => {
-          console.warn('[Payment Config Fetch Error]', err);
-        });
 
       // Query authoritative server-side subscription state only for signed-in real users
       const uid = authUser?.uid || authUser?.userId;
@@ -286,10 +271,260 @@ export default function UpgradeModal({
   const activeGateway = GATEWAY_CONFIGS[countryConfig.gateway];
   const plans = countryConfig.plans;
 
-  // Selected plan object
+  // Selected plan & billing refs for PayPal JS SDK callbacks
   const activePlan = plans.find(p => p.id === selectedPlanId) || plans[0];
   const activePlanRef = useRef(activePlan);
   activePlanRef.current = activePlan;
+  const billingCountryRef = useRef(billingCountry);
+  billingCountryRef.current = billingCountry;
+
+  // Refresh authoritative entitlement from /api/subscription/account-status immediately after checkout
+  const refreshAuthoritativeAccountStatus = async (
+    uid?: string,
+    userEmail?: string | null,
+    fallbackSub?: Subscription | null
+  ): Promise<Subscription | null> => {
+    if (isRealUserId(uid)) {
+      try {
+        const headers: Record<string, string> = { ...getAuthHeaders() };
+        if (uid) headers['x-user-id'] = uid;
+        if (userEmail) headers['x-user-email'] = userEmail;
+        const statusRes = await fetch('/api/subscription/account-status', {
+          credentials: 'include',
+          headers,
+        });
+        if (statusRes.ok) {
+          const statusData = await statusRes.json();
+          if (
+            statusData?.hasActiveSubscription &&
+            statusData?.subscription &&
+            isEntitlementActive(statusData.subscription)
+          ) {
+            setServerSubscription(statusData.subscription);
+            saveStoredEntitlement(statusData.subscription, 'server', {
+              userId: uid,
+              userEmail: userEmail || undefined,
+            });
+            if (onSuccess) {
+              onSuccess(statusData.subscription);
+            }
+            return statusData.subscription as Subscription;
+          }
+        }
+      } catch (refreshErr) {
+        console.warn('[UpgradeModal] Post-payment account-status refresh failed:', refreshErr);
+      }
+    }
+
+    if (fallbackSub && isEntitlementActive(fallbackSub) && isRealUserId(uid)) {
+      setServerSubscription(fallbackSub);
+      saveStoredEntitlement(fallbackSub, 'server', {
+        userId: uid,
+        userEmail: userEmail || undefined,
+      });
+      if (onSuccess) {
+        onSuccess(fallbackSub);
+      }
+      return fallbackSub;
+    }
+
+    return null;
+  };
+
+  // Fetch public PayPal configuration from backend (/api/subscription/paypal-config -> /api/subscription/config -> VITE_PAYPAL_CLIENT_ID)
+  useEffect(() => {
+    if (!isOpen) return;
+
+    let cancelled = false;
+    setIsPayPalConfigLoading(true);
+    setPaypalConfigError(null);
+
+    const loadPayPalConfig = async () => {
+      const fetchJsonWithTimeout = async (url: string, ms: number) => {
+        const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+        const timer = controller ? window.setTimeout(() => controller.abort(), ms) : null;
+        try {
+          const r = await fetch(url, controller ? { signal: controller.signal } : undefined);
+          if (!r.ok) return null;
+          return await r.json();
+        } finally {
+          if (timer !== null) window.clearTimeout(timer);
+        }
+      };
+
+      try {
+        let cfg: any = null;
+        try {
+          cfg = await fetchJsonWithTimeout('/api/subscription/paypal-config', 6000);
+        } catch {
+          // Fall back cleanly below
+        }
+
+        if (!cfg) {
+          cfg = await fetchJsonWithTimeout('/api/subscription/config', 6000);
+        }
+
+        if (cancelled) return;
+
+        const resolvedClientId = String(
+          cfg?.clientId || cfg?.paypalClientId || cfg?.PAYPAL_CLIENT_ID || envFallbackPayPalClientId || ''
+        ).trim();
+        const resolvedMode = String(cfg?.mode || cfg?.paypalMode || cfg?.PAYPAL_MODE || 'live').trim() || 'live';
+        const resolvedRecurring = Boolean(cfg?.recurringAvailable ?? cfg?.paypalRecurringAvailable);
+
+        setPaypalClientId(resolvedClientId);
+        setPaypalMode(resolvedMode);
+        setPaypalRecurringAvailable(resolvedRecurring);
+        if (!resolvedClientId) {
+          setPaypalConfigError(
+            language === 'fr-FR'
+              ? 'Identifiant client PayPal introuvable sur le serveur. Veuillez réessayer ou contacter le support.'
+              : 'PayPal Client ID is not configured on the server yet. Please retry or contact support.'
+          );
+        }
+      } catch (err) {
+        if (cancelled) return;
+        console.warn('[PayPal Config Fetch Error]', err);
+        if (envFallbackPayPalClientId) {
+          setPaypalClientId(envFallbackPayPalClientId);
+        } else {
+          setPaypalConfigError(
+            language === 'fr-FR'
+              ? 'Impossible de récupérer la configuration PayPal. Vérifiez votre connexion et réessayez.'
+              : 'Unable to load PayPal configuration from server. Please check your connection and retry.'
+          );
+        }
+      } finally {
+        if (!cancelled) {
+          setIsPayPalConfigLoading(false);
+        }
+      }
+    };
+
+    loadPayPalConfig();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [isOpen, paypalRetryNonce, envFallbackPayPalClientId, language]);
+
+  // Load PayPal JS SDK dynamically for international users (with pending-script attachment, timeout guard & retry)
+  useEffect(() => {
+    if (!isOpen || isUserPremium || isIndia || isPayPalConfigLoading || !paypalClientId) {
+      setIsPayPalSdkReady(false);
+      return;
+    }
+
+    let cancelled = false;
+    setPaypalSdkError(null);
+    const desiredRecurring = paypalRecurringAvailable ? 'true' : 'false';
+    const scriptId = 'paypal-sdk-js';
+    let targetScript = document.getElementById(scriptId) as HTMLScriptElement | null;
+
+    if (
+      targetScript &&
+      targetScript.dataset.clientId === paypalClientId &&
+      targetScript.dataset.recurring === desiredRecurring &&
+      targetScript.dataset.retryNonce === String(paypalRetryNonce) &&
+      targetScript.dataset.status !== 'error' &&
+      window.paypal?.Buttons
+    ) {
+      setIsPayPalSdkReady(true);
+      return;
+    }
+
+    const failMsg =
+      language === 'fr-FR'
+        ? 'Les boutons intégrés PayPal sont indisponibles sur ce navigateur. Cliquez sur « Continuer vers le paiement » ci-dessous pour payer directement sur PayPal.'
+        : 'Embedded PayPal buttons are unavailable in this browser. Click "Continue to Payment" below to pay directly on PayPal\'s checkout page.';
+
+    const timeoutMs = 6000;
+    let loadTimeoutId: number | null = null;
+
+    const clearLoadTimeout = () => {
+      if (loadTimeoutId !== null) {
+        window.clearTimeout(loadTimeoutId);
+        loadTimeoutId = null;
+      }
+    };
+
+    const handleLoadSuccess = () => {
+      clearLoadTimeout();
+      if (cancelled) return;
+      if (window.paypal?.Buttons) {
+        if (targetScript) targetScript.dataset.status = 'ready';
+        setPaypalSdkError(null);
+        setIsPayPalSdkReady(true);
+      } else {
+        if (targetScript) targetScript.dataset.status = 'error';
+        setIsPayPalSdkReady(false);
+        setPaypalSdkError(failMsg);
+      }
+    };
+
+    const handleLoadFailure = () => {
+      clearLoadTimeout();
+      if (cancelled) return;
+      if (targetScript) targetScript.dataset.status = 'error';
+      setIsPayPalSdkReady(false);
+      setPaypalSdkError(failMsg);
+    };
+
+    if (
+      targetScript &&
+      (targetScript.dataset.clientId !== paypalClientId ||
+        targetScript.dataset.recurring !== desiredRecurring ||
+        targetScript.dataset.retryNonce !== String(paypalRetryNonce) ||
+        targetScript.dataset.status === 'error')
+    ) {
+      targetScript.remove();
+      targetScript = null;
+      try {
+        delete (window as any).paypal;
+      } catch {}
+    }
+
+    loadTimeoutId = window.setTimeout(() => {
+      if (!cancelled && !window.paypal?.Buttons) {
+        handleLoadFailure();
+      }
+    }, timeoutMs);
+
+    if (targetScript) {
+      // Attach to already-pending script tag so quick modal reopens never spin forever
+      targetScript.addEventListener('load', handleLoadSuccess);
+      targetScript.addEventListener('error', handleLoadFailure);
+      return () => {
+        cancelled = true;
+        clearLoadTimeout();
+        targetScript?.removeEventListener('load', handleLoadSuccess);
+        targetScript?.removeEventListener('error', handleLoadFailure);
+      };
+    }
+
+    const script = document.createElement('script');
+    targetScript = script;
+    script.id = scriptId;
+    script.dataset.clientId = paypalClientId;
+    script.dataset.recurring = desiredRecurring;
+    script.dataset.retryNonce = String(paypalRetryNonce);
+    script.dataset.status = 'loading';
+    script.async = true;
+    script.src = paypalRecurringAvailable
+      ? `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(paypalClientId)}&currency=USD&intent=subscription&vault=true`
+      : `https://www.paypal.com/sdk/js?client-id=${encodeURIComponent(paypalClientId)}&currency=USD&intent=capture`;
+
+    script.addEventListener('load', handleLoadSuccess);
+    script.addEventListener('error', handleLoadFailure);
+    document.body.appendChild(script);
+
+    return () => {
+      cancelled = true;
+      clearLoadTimeout();
+      script.removeEventListener('load', handleLoadSuccess);
+      script.removeEventListener('error', handleLoadFailure);
+    };
+  }, [isOpen, isUserPremium, isIndia, isPayPalConfigLoading, paypalClientId, paypalRecurringAvailable, paypalRetryNonce, language]);
 
   // Helper to load Razorpay SDK dynamically
   const loadRazorpayScript = (): Promise<boolean> => {
@@ -313,33 +548,7 @@ export default function UpgradeModal({
     });
   };
 
-  // Helper to load PayPal SDK dynamically with USD currency
-  const loadPaypalScript = (clientId: string): Promise<boolean> => {
-    return new Promise((resolve) => {
-      if (window.paypal) {
-        resolve(true);
-        return;
-      }
-      const existingScript = document.getElementById('paypal-sdk-script') as HTMLScriptElement | null;
-      if (existingScript) {
-        if (existingScript.src.includes(`client-id=${clientId}`)) {
-          existingScript.addEventListener('load', () => resolve(true));
-          existingScript.addEventListener('error', () => resolve(false));
-          return;
-        } else {
-          existingScript.remove();
-        }
-      }
-      const script = document.createElement('script');
-      script.id = 'paypal-sdk-script';
-      script.src = `https://www.paypal.com/sdk/js?client-id=${clientId}&currency=USD&intent=capture`;
-      script.onload = () => resolve(true);
-      script.onerror = () => resolve(false);
-      document.body.appendChild(script);
-    });
-  };
-
-  // Verify transaction on backend
+  // Verify Razorpay or PayPal Orders v2 transaction on backend and refresh account-status
   const handleVerifyPaymentOnBackend = async (payload: {
     orderId: string;
     paymentId?: string;
@@ -348,6 +557,8 @@ export default function UpgradeModal({
   }) => {
     try {
       const uid = authUser?.uid || authUser?.userId;
+      const planSnapshot = activePlanRef.current;
+      const countrySnapshot = billingCountryRef.current;
       const headers: Record<string, string> = {
         ...getAuthHeaders(),
         'Content-Type': 'application/json',
@@ -365,269 +576,224 @@ export default function UpgradeModal({
         headers,
         body: JSON.stringify({
           ...payload,
-          billingCountry: billingCountry,
-          planType: activePlan.id,
-          planId: activePlan.id,
-          plan: activePlan.id,
+          billingCountry: countrySnapshot,
+          planType: planSnapshot.id,
+          planId: planSnapshot.id,
+          plan: planSnapshot.id,
           userId: uid,
           userEmail: authUser?.email,
         }),
       });
+
+      await refreshAuthoritativeAccountStatus(uid, authUser?.email, data.subscription);
 
       setPaymentSuccessMessage(
         language === 'fr-FR'
           ? 'Paiement vérifié avec succès ! Bienvenue dans Study Planner Premium.'
           : 'Payment verified successfully! Welcome to Study Planner Premium.'
       );
-      if (onSuccess && data.subscription) {
-        onSuccess(data.subscription);
-      }
 
       setTimeout(() => {
         setIsLoading(false);
         onClose();
       }, 1500);
     } catch (err: any) {
-      const displayErr = err?.message || 'Payment verification failed. Please contact support.';
+      const displayErr = err?.message || `Payment verification failed. Please contact ${SUPPORT_EMAIL}.`;
       console.error('[Verify Payment Error]', err);
       setError(displayErr);
       setIsLoading(false);
     }
   };
 
-  // Dedicated effect to mount PayPal Buttons when billing country is outside India
+  // Verify PayPal Subscriptions API recurring purchase on backend and refresh account-status
+  const handleActivatePayPalSubscription = async (subscriptionId: string) => {
+    try {
+      const uid = authUser?.uid || authUser?.userId;
+      const headers: Record<string, string> = {
+        ...getAuthHeaders(),
+        'Content-Type': 'application/json',
+      };
+      if (uid) headers['x-user-id'] = uid;
+      if (authUser?.email) headers['x-user-email'] = authUser.email;
+
+      const actData = await safeFetchJson('/api/subscription/paypal/activate-subscription', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ subscriptionId }),
+      });
+
+      await refreshAuthoritativeAccountStatus(uid, authUser?.email, actData.subscription);
+
+      setPaymentSuccessMessage(
+        language === 'fr-FR'
+          ? 'Abonnement PayPal activé avec succès ! Bienvenue dans Study Planner Premium.'
+          : 'PayPal subscription verified and activated! Welcome to Study Planner Premium.'
+      );
+
+      setTimeout(() => {
+        setIsLoading(false);
+        onClose();
+      }, 1500);
+    } catch (err: any) {
+      console.error('[PayPal Subscription Activate Error]', err);
+      setError(err?.message || `PayPal activation failed. Please contact ${SUPPORT_EMAIL}.`);
+      setIsLoading(false);
+    }
+  };
+
+  // Render interactive PayPal Buttons when international PayPal SDK is ready and user is signed in
   useEffect(() => {
-    if (!isOpen || isUserPremium || isIndia) {
-      if (activePayPalButtonsRef.current) {
-        try {
-          if (typeof activePayPalButtonsRef.current.close === 'function') {
-            activePayPalButtonsRef.current.close();
-          }
-        } catch (_) {}
-        activePayPalButtonsRef.current = null;
-      }
+    if (
+      !isOpen ||
+      isUserPremium ||
+      isIndia ||
+      !isPayPalSdkReady ||
+      !window.paypal?.Buttons ||
+      !paypalContainerRef.current ||
+      !authUser ||
+      !isRealUserId(authUser.uid || authUser.userId)
+    ) {
       return;
     }
 
-    let isCancelled = false;
+    const container = paypalContainerRef.current;
+    container.innerHTML = '';
+    let disposed = false;
 
-    const initPayPalButtons = async () => {
-      try {
-        let cid = paypalClientId;
-        if (!cid) {
-          const cfgRes = await fetch('/api/subscription/config');
-          if (cfgRes.ok) {
-            const cfg = await cfgRes.json();
-            if (cfg.paypalClientId) {
-              cid = cfg.paypalClientId;
-              if (!isCancelled) setPaypalClientId(cid);
-            }
-          }
-        }
-
-        if (!cid || isCancelled) return;
-
-        const isLoaded = await loadPaypalScript(cid);
-        if (!isLoaded || !window.paypal || isCancelled) return;
-
-        if (!isCancelled) {
-          setIsPaypalSdkReady(true);
-        }
-
-        const container = paypalContainerRef.current || document.getElementById('paypal-button-container');
-        if (!container || !container.isConnected || isCancelled) return;
-
-        // If buttons are already rendered in this container, do not re-render
-        if (activePayPalButtonsRef.current && container.children.length > 0) {
-          return;
-        }
-
-        // Clean up previous button instance safely
-        if (activePayPalButtonsRef.current) {
-          try {
-            if (typeof activePayPalButtonsRef.current.close === 'function') {
-              activePayPalButtonsRef.current.close();
-            }
-          } catch (_) {}
-          activePayPalButtonsRef.current = null;
-        }
-
-        container.innerHTML = '';
-
-        if (isCancelled || !container.isConnected) return;
-
-        const buttons = window.paypal.Buttons({
-          style: {
-            layout: 'vertical',
-            color: 'gold',
-            shape: 'rect',
-            label: 'paypal',
-            height: 42,
-          },
-          createOrder: async () => {
-            const currentAuth = authUserRef.current;
-            const currentPlan = activePlanRef.current;
-            const currentCountry = billingCountryRef.current;
-            const currentLang = languageRef.current;
-
-            const currentUid = currentAuth?.uid || currentAuth?.userId;
-            if (!currentAuth || !currentUid) {
-              setError(
-                currentLang === 'fr-FR'
-                  ? 'Veuillez vérifier votre compte ci-dessous avant de procéder au paiement.'
-                  : 'Please verify your account below before proceeding to payment.'
-              );
-              const authElem = document.getElementById('email-account-auth-container');
-              if (authElem) authElem.scrollIntoView({ behavior: 'smooth' });
-              throw new Error('AUTH_REQUIRED');
-            }
-
-            setIsLoading(true);
-            setError(null);
-            try {
-              const headers: Record<string, string> = {
-                ...getAuthHeaders(),
-                'Content-Type': 'application/json',
-              };
-              if (currentUid) headers['x-user-id'] = currentUid;
-              if (currentAuth.email) headers['x-user-email'] = currentAuth.email;
-
-              const orderData = await safeFetchJson('/api/subscription/create-order', {
-                method: 'POST',
-                credentials: 'include',
-                headers,
-                body: JSON.stringify({
-                  planType: currentPlan.id,
-                  planId: currentPlan.id,
-                  plan: currentPlan.id,
-                  billingCountry: currentCountry,
-                  country: currentCountry,
-                  userId: currentUid,
-                  userEmail: currentAuth.email,
-                }),
-              });
-
-              if (orderData.alreadyActive && isEntitlementActive(orderData.subscription) && isRealUserId(currentUid)) {
-                setError(null);
-                setPaymentSuccessMessage(
-                  currentLang === 'fr-FR'
-                    ? 'Votre abonnement Premium est déjà actif.'
-                    : 'Your Premium subscription is already active.'
-                );
-                setServerSubscription(orderData.subscription);
-                saveStoredEntitlement(orderData.subscription, 'server', {
-                  userId: currentUid,
-                  userEmail: currentAuth.email || undefined,
-                });
-                if (onSuccessRef.current) {
-                  onSuccessRef.current(orderData.subscription);
-                }
-                setIsLoading(false);
-                throw new Error('ALREADY_ACTIVE');
-              }
-
-              return orderData.orderId;
-            } catch (createErr: any) {
-              setIsLoading(false);
-              const isAlreadyPremium =
-                createErr?.code === 'ALREADY_PREMIUM' ||
-                createErr?.data?.alreadyActive ||
-                createErr?.message === 'ALREADY_ACTIVE' ||
-                (typeof createErr?.message === 'string' && createErr.message.includes('ALREADY_PREMIUM'));
-
-              const existingSub = createErr?.data?.subscription;
-              if (isAlreadyPremium && isEntitlementActive(existingSub) && isRealUserId(currentUid)) {
-                setError(null);
-                setPaymentSuccessMessage(
-                  currentLang === 'fr-FR'
-                    ? 'Votre abonnement Premium est déjà actif.'
-                    : 'Your Premium subscription is already active.'
-                );
-                setServerSubscription(existingSub);
-                saveStoredEntitlement(existingSub, 'server', {
-                  userId: currentUid,
-                  userEmail: currentAuth.email || undefined,
-                });
-                if (onSuccessRef.current) {
-                  onSuccessRef.current(existingSub);
-                }
-                throw new Error('ALREADY_ACTIVE');
-              }
-
-              if (createErr.message !== 'AUTH_REQUIRED') {
-                setError(createErr.message || 'Failed to initiate PayPal order');
-              }
-              throw createErr;
-            }
-          },
-          onApprove: async (data: any) => {
-            await handleVerifyPaymentOnBackend({
-              orderId: data.orderID,
-              provider: 'paypal',
-            });
-          },
-          onError: (err: any) => {
-            const detailStr = typeof err === 'string' ? err : err?.message || JSON.stringify(err);
-            if (
-              detailStr.includes('ALREADY_ACTIVE') ||
-              detailStr.includes('ALREADY_PREMIUM') ||
-              detailStr.includes('AUTH_REQUIRED') ||
-              detailStr.includes('already active')
-            ) {
-              setError(null);
-              setIsLoading(false);
-              return;
-            }
-            console.error('[PayPal SDK Error]', err);
-            setError(languageRef.current === 'fr-FR' ? `Erreur PayPal : ${detailStr}` : `PayPal Checkout Error: ${detailStr}`);
-            setIsLoading(false);
-          },
-          onCancel: () => {
-            setIsLoading(false);
-          },
-        });
-
-        activePayPalButtonsRef.current = buttons;
-
-        if (typeof buttons.isEligible === 'function' && !buttons.isEligible()) {
-          return;
-        }
-
-        if (container.isConnected && !isCancelled) {
-          await buttons.render(container).catch((renderErr: any) => {
-            const msg = renderErr?.message || String(renderErr);
-            if (msg.includes('container element removed') || isCancelled || !container.isConnected) {
-              return;
-            }
-            console.warn('[PayPal Render Error]', renderErr);
-          });
-        }
-      } catch (err: any) {
-        const msg = err?.message || String(err);
-        if (!msg.includes('container element removed')) {
-          console.warn('[PayPal setup exception]', err);
-        }
-      }
+    const uid = authUser.uid || authUser.userId;
+    const buildHeaders = (): Record<string, string> => {
+      const headers: Record<string, string> = {
+        ...getAuthHeaders(),
+        'Content-Type': 'application/json',
+      };
+      if (uid) headers['x-user-id'] = uid;
+      if (authUser.email) headers['x-user-email'] = authUser.email;
+      return headers;
     };
 
-    // Small delay to ensure container element is mounted in DOM
-    const timer = setTimeout(initPayPalButtons, 150);
+    const buttonConfig: Record<string, any> = {
+      style: {
+        layout: 'vertical',
+        color: 'gold',
+        shape: 'pill',
+        label: paypalRecurringAvailable ? 'subscribe' : 'paypal',
+        height: 44,
+      },
+      onCancel: () => {
+        setIsLoading(false);
+      },
+      onError: (ppErr: any) => {
+        if (disposed) return;
+        console.error('[PayPal Buttons Error]', ppErr);
+        setIsLoading(false);
+        setError(
+          (typeof ppErr?.message === 'string' && ppErr.message) ||
+            (language === 'fr-FR'
+              ? `Erreur PayPal lors du paiement. Contactez ${SUPPORT_EMAIL} si besoin.`
+              : `PayPal checkout encountered an issue. Please try again or contact ${SUPPORT_EMAIL}.`)
+        );
+      },
+    };
+
+    if (paypalRecurringAvailable) {
+      buttonConfig.createSubscription = async () => {
+        setIsLoading(true);
+        setError(null);
+        setPaymentSuccessMessage(null);
+        const plan = activePlanRef.current;
+        const subData = await safeFetchJson('/api/subscription/paypal/create-subscription', {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildHeaders(),
+          body: JSON.stringify({
+            planType: plan.id === 'yearly' ? 'yearly' : 'monthly',
+            billingCountry: billingCountryRef.current,
+          }),
+        });
+        if (!subData?.subscriptionId) {
+          throw new Error('Server did not return a PayPal subscriptionId.');
+        }
+        return subData.subscriptionId;
+      };
+      buttonConfig.onApprove = async (data: any) => {
+        if (!data?.subscriptionID) {
+          throw new Error('Missing PayPal subscriptionID from approval callback.');
+        }
+        await handleActivatePayPalSubscription(String(data.subscriptionID));
+      };
+    } else {
+      buttonConfig.createOrder = async () => {
+        setIsLoading(true);
+        setError(null);
+        setPaymentSuccessMessage(null);
+        const plan = activePlanRef.current;
+        const orderData = await safeFetchJson('/api/subscription/create-order', {
+          method: 'POST',
+          credentials: 'include',
+          headers: buildHeaders(),
+          body: JSON.stringify({
+            planType: plan.id,
+            planId: plan.id,
+            plan: plan.id,
+            billingCountry: billingCountryRef.current,
+            country: billingCountryRef.current,
+          }),
+        });
+        if (orderData?.alreadyActive && isEntitlementActive(orderData.subscription)) {
+          await refreshAuthoritativeAccountStatus(uid, authUser.email, orderData.subscription);
+          throw new Error('ALREADY_PREMIUM');
+        }
+        if (!orderData?.orderId) {
+          throw new Error('Server did not return a valid PayPal orderId.');
+        }
+        return orderData.orderId;
+      };
+      buttonConfig.onApprove = async (data: any) => {
+        if (!data?.orderID) {
+          throw new Error('Missing PayPal orderID from approval callback.');
+        }
+        await handleVerifyPaymentOnBackend({
+          orderId: String(data.orderID),
+          provider: 'paypal',
+        });
+      };
+    }
+
+    try {
+      const buttons = window.paypal.Buttons(buttonConfig);
+      if (buttons && typeof buttons.render === 'function') {
+        buttons.render(container).catch((renderErr: any) => {
+          if (!disposed) {
+            console.warn('[PayPal Buttons Render Warning]', renderErr);
+            setPaypalSdkError(
+              language === 'fr-FR'
+                ? 'Impossible d\'afficher les boutons PayPal. Cliquez sur Réessayer.'
+                : 'PayPal buttons failed to render cleanly. Click Retry below to reload PayPal.'
+            );
+          }
+        });
+      }
+    } catch (renderEx: any) {
+      console.warn('[PayPal Buttons Exception]', renderEx);
+      if (!disposed) {
+        setPaypalSdkError(
+          language === 'fr-FR'
+            ? 'Erreur lors de l\'initialisation de PayPal Checkout. Cliquez sur Réessayer.'
+            : 'PayPal initialization failed. Click Retry below to reload PayPal.'
+        );
+      }
+    }
 
     return () => {
-      isCancelled = true;
-      clearTimeout(timer);
-      if (activePayPalButtonsRef.current) {
-        try {
-          if (typeof activePayPalButtonsRef.current.close === 'function') {
-            activePayPalButtonsRef.current.close();
-          }
-        } catch (_) {}
-        activePayPalButtonsRef.current = null;
+      disposed = true;
+      if (container) {
+        container.innerHTML = '';
       }
     };
-  }, [isOpen, isUserPremium, isIndia, paypalClientId]);
+  }, [isOpen, isUserPremium, isIndia, isPayPalConfigLoading, paypalConfigError, paypalSdkError, isPayPalSdkReady, paypalRecurringAvailable, activeUid, language]);
 
-  // Execute checkout with duplicate purchase protection
+  // Execute checkout with duplicate purchase protection (Razorpay for India, PayPal hosted redirect for International)
   const handleCheckout = async () => {
     // Client-side guard: Never allow an already active premium subscriber to start checkout
     if (isUserPremium) {
@@ -642,35 +808,12 @@ export default function UpgradeModal({
     if (!authUser || !authUser.uid) {
       setError(
         language === 'fr-FR'
-          ? 'Veuillez d\'abord créer un compte ou vous connecter avec votre prénom et mot de passe pour continuer vers le paiement.'
-          : 'Please create an account or log in with your First Name and password first to continue to payment.'
+          ? 'Veuillez d\'abord créer un compte ou vous connecter pour continuer vers le paiement.'
+          : 'Please create an account or sign in first to continue to payment.'
       );
       const authElem = document.getElementById('email-account-auth-container');
       if (authElem) {
         authElem.scrollIntoView({ behavior: 'smooth' });
-      }
-      return;
-    }
-
-    // For international users with PayPal buttons visible, highlight the PayPal button
-    if (!isIndia) {
-      const paypalSection = document.getElementById('paypal-checkout-section');
-      if (paypalSection) {
-        paypalSection.scrollIntoView({ behavior: 'smooth', block: 'center' });
-      }
-      const container = paypalContainerRef.current || document.getElementById('paypal-button-container');
-      if (container) {
-        container.classList.add('ring-2', 'ring-[#6750A4]', 'ring-offset-2', 'rounded-xl');
-        setTimeout(() => {
-          container?.classList.remove('ring-2', 'ring-[#6750A4]', 'ring-offset-2', 'rounded-xl');
-        }, 2000);
-      }
-      if (!isPaypalSdkReady) {
-        setError(
-          language === 'fr-FR'
-            ? 'Le module PayPal est en cours de chargement. Veuillez patienter...'
-            : 'PayPal checkout is loading. Please wait a moment...'
-        );
       }
       return;
     }
@@ -692,7 +835,69 @@ export default function UpgradeModal({
         headers['x-user-email'] = authUser.email;
       }
 
-      // 1. Create order on secure backend (Backend enforces duplicate protection)
+      if (!isIndia) {
+        const origin = typeof window !== 'undefined' ? window.location.origin : '';
+        const targetPlan = activePlan.id === 'yearly' ? 'yearly' : activePlan.id === 'quarterly' ? 'quarterly' : 'monthly';
+
+        if (paypalRecurringAvailable && (targetPlan === 'monthly' || targetPlan === 'yearly')) {
+          const subData = await safeFetchJson('/api/subscription/paypal/create-subscription', {
+            method: 'POST',
+            credentials: 'include',
+            headers,
+            body: JSON.stringify({
+              planType: targetPlan,
+              billingCountry,
+              ...(origin ? {
+                returnUrl: `${origin}/?paypal_subscription=success&plan=${targetPlan}`,
+                cancelUrl: `${origin}/?paypal_subscription=cancelled`,
+              } : {}),
+            }),
+          });
+          if (subData?.alreadyActive && isEntitlementActive(subData.subscription)) {
+            await refreshAuthoritativeAccountStatus(uid, authUser.email, subData.subscription);
+            setIsLoading(false);
+            return;
+          }
+          const subRedirect = subData?.approveUrl || subData?.approvalUrl;
+          if (subRedirect && typeof subRedirect === 'string') {
+            window.location.assign(subRedirect);
+            return;
+          }
+          throw new Error('PayPal subscription approval URL was not returned by server.');
+        }
+
+        const orderData = await safeFetchJson('/api/subscription/create-order', {
+          method: 'POST',
+          credentials: 'include',
+          headers,
+          body: JSON.stringify({
+            planType: targetPlan,
+            planId: targetPlan,
+            plan: targetPlan,
+            billingCountry,
+            country: billingCountry,
+            ...(origin ? {
+              returnUrl: `${origin}/?paypal_checkout=success&plan=${targetPlan}`,
+              cancelUrl: `${origin}/?paypal_checkout=cancelled`,
+            } : {}),
+          }),
+        });
+
+        if (orderData.alreadyActive && isEntitlementActive(orderData.subscription) && isRealUserId(uid)) {
+          await refreshAuthoritativeAccountStatus(uid, authUser.email, orderData.subscription);
+          setIsLoading(false);
+          return;
+        }
+
+        const approveRedirect = orderData?.approveUrl || orderData?.approvalUrl;
+        if (approveRedirect && typeof approveRedirect === 'string') {
+          window.location.assign(approveRedirect);
+          return;
+        }
+        throw new Error('PayPal checkout approval URL was not returned by server.');
+      }
+
+      // 1. India Checkout: Create Razorpay order on secure backend (Backend enforces duplicate protection)
       const orderData = await safeFetchJson('/api/subscription/create-order', {
         method: 'POST',
         credentials: 'include',
@@ -1200,35 +1405,91 @@ export default function UpgradeModal({
                     </div>
                   </div>
 
-                  {/* Dynamic PayPal Gateway Container (Rendered when PayPal is active) */}
+                  {/* International PayPal Checkout Container */}
                   {!isIndia && (
                     <div className="p-4 bg-slate-50/90 rounded-2xl border border-slate-200/90 space-y-3" id="paypal-checkout-section">
                       <div className="flex items-center justify-between text-xs font-bold text-slate-800">
                         <div className="flex items-center gap-2">
                           <CreditCard className="w-4 h-4 text-[#6750A4]" />
-                          <span>{t('premium.completeInPaypal')}</span>
+                          <span>
+                            {language === 'fr-FR'
+                              ? 'Paiement international sécurisé via PayPal'
+                              : 'Secure International Checkout with PayPal'}
+                          </span>
                         </div>
-                        <span className="text-[10px] font-bold text-emerald-700 bg-emerald-100/80 px-2 py-0.5 rounded-full">
-                          USD ($) • PayPal & Cards
+                        <span className="text-[10px] font-bold text-indigo-700 bg-indigo-100/80 px-2 py-0.5 rounded-full">
+                          USD ($) • {activeGateway.name}{paypalMode === 'sandbox' ? ' (Sandbox)' : ''}
                         </span>
                       </div>
 
                       <p className="text-[11px] text-slate-500">
-                        {language === 'fr-FR' 
-                          ? 'Payez en toute sécurité avec votre compte PayPal ou par carte bancaire/crédit.' 
-                          : 'Pay securely using your PayPal balance, debit, or credit card.'}
+                        {language === 'fr-FR'
+                          ? 'Payez avec PayPal ou carte bancaire : votre accès Premium s\'active immédiatement et se synchronise automatiquement.'
+                          : activeGateway.description}
                       </p>
 
-                      <div 
-                        ref={paypalContainerRef}
-                        id="paypal-button-container" 
-                        className="w-full min-h-[42px] transition-all"
-                      />
-
-                      {!isPaypalSdkReady && (
-                        <div className="flex items-center justify-center gap-2 py-3 text-xs text-slate-500">
+                      {isPayPalConfigLoading ? (
+                        <div className="flex items-center justify-center gap-2 py-3 text-xs text-slate-600" id="paypal-config-loading">
                           <Loader2 className="w-4 h-4 animate-spin text-[#6750A4]" />
                           <span>{t('premium.paypalLoading')}</span>
+                        </div>
+                      ) : paypalConfigError || !paypalClientId ? (
+                        <div className="p-3 bg-amber-50 border border-amber-200 rounded-xl space-y-2" id="paypal-config-error">
+                          <p className="text-[11px] text-amber-800 font-semibold">
+                            {paypalConfigError ||
+                              (language === 'fr-FR'
+                                ? 'PayPal Checkout est en attente de configuration serveur.'
+                                : 'PayPal Checkout is awaiting live server key configuration.')}
+                          </p>
+                          <button
+                            type="button"
+                            onClick={() => setPaypalRetryNonce((n) => n + 1)}
+                            id="retry-paypal-config-btn"
+                            className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-amber-100/70 border border-amber-300 text-amber-900 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>{language === 'fr-FR' ? 'Réessayer' : 'Retry PayPal'}</span>
+                          </button>
+                        </div>
+                      ) : !authUser || !isRealUserId(activeUid) ? (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            const authElem = document.getElementById('email-account-auth-container');
+                            if (authElem) authElem.scrollIntoView({ behavior: 'smooth' });
+                          }}
+                          className="w-full py-2.5 px-3 bg-white border border-indigo-200 hover:border-indigo-400 text-[#6750A4] text-xs font-bold rounded-xl transition-colors cursor-pointer"
+                        >
+                          {language === 'fr-FR'
+                            ? 'Connectez-vous ou créez un compte ci-dessus pour payer via PayPal'
+                            : 'Sign in or create an account above to pay with PayPal'}
+                        </button>
+                      ) : (
+                        <div className="space-y-2">
+                          {paypalSdkError ? (
+                            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl space-y-2" id="paypal-sdk-error">
+                              <p className="text-[11px] text-rose-700 font-semibold">{paypalSdkError}</p>
+                              <button
+                                type="button"
+                                onClick={() => setPaypalRetryNonce((n) => n + 1)}
+                                id="retry-paypal-sdk-btn"
+                                className="inline-flex items-center gap-1.5 px-3 py-1.5 bg-white hover:bg-rose-100/60 border border-rose-300 text-rose-800 rounded-lg text-[11px] font-bold transition-colors cursor-pointer"
+                              >
+                                <RefreshCw className="w-3.5 h-3.5" />
+                                <span>{language === 'fr-FR' ? 'Recharger PayPal' : 'Retry PayPal'}</span>
+                              </button>
+                            </div>
+                          ) : !isPayPalSdkReady ? (
+                            <div className="flex items-center justify-center gap-2 py-3 text-xs text-slate-600" id="paypal-sdk-loading">
+                              <Loader2 className="w-4 h-4 animate-spin text-[#6750A4]" />
+                              <span>{t('premium.paypalLoading')}</span>
+                            </div>
+                          ) : null}
+                          <div
+                            id="paypal-button-container"
+                            ref={paypalContainerRef}
+                            className={isPayPalSdkReady && !paypalSdkError ? 'min-h-[46px]' : 'hidden'}
+                          />
                         </div>
                       )}
                     </div>
@@ -1271,25 +1532,35 @@ export default function UpgradeModal({
                     <span>{language === 'fr-FR' ? 'Premium actif — Retourner à l\'application' : 'Premium Active — Return to App'}</span>
                   </button>
 
-                  <div className="flex items-center justify-between text-[11px] text-slate-500 px-1">
+                  <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 px-1">
                     <div className="flex items-center gap-1.5">
                       <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
                       <span>{language === 'fr-FR' ? 'Abonnement actif en règle' : 'Active Subscription in Good Standing'}</span>
                     </div>
-                    {onOpenRestore && (
-                      <button
-                        type="button"
-                        onClick={onOpenRestore}
-                        className="text-[#6750A4] hover:underline font-semibold cursor-pointer"
+                    <div className="flex items-center gap-3">
+                      <a
+                        href={buildSupportMailto(activeUid, authUser?.email)}
+                        className="inline-flex items-center gap-1 text-[#6750A4] hover:underline font-semibold"
+                        id="upgrade-active-support-link"
                       >
-                        {t('settings.restorePurchase')}
-                      </button>
-                    )}
+                        <Mail className="w-3 h-3" />
+                        <span>{language === 'fr-FR' ? 'Support' : 'Contact Support'}</span>
+                      </a>
+                      {onOpenRestore && (
+                        <button
+                          type="button"
+                          onClick={onOpenRestore}
+                          className="text-[#6750A4] hover:underline font-semibold cursor-pointer"
+                        >
+                          {t('settings.restorePurchase')}
+                        </button>
+                      )}
+                    </div>
                   </div>
                 </div>
               ) : (
                 /* ========================================================================= */
-                /* FREE / EXPIRED USER FOOTER: PURCHASE BUTTON                               */
+                /* FREE / EXPIRED USER FOOTER: PURCHASE BUTTON & SUPPORT LINKS               */
                 /* ========================================================================= */
                 <div className="space-y-2">
                   <button
@@ -1301,30 +1572,50 @@ export default function UpgradeModal({
                     {isLoading ? (
                       <>
                         <Loader2 className="w-4 h-4 animate-spin" />
-                        <span>{language === 'fr-FR' ? 'Sécurisation de la connexion de paiement...' : 'Securing Payment Connection...'}</span>
+                        <span>
+                          {language === 'fr-FR'
+                            ? 'Redirection sécurisée vers le paiement...'
+                            : 'Opening Secure Checkout...'}
+                        </span>
                       </>
                     ) : (
                       <span>
-                        {language === 'fr-FR'
-                          ? `Continuer vers le paiement — ${activePlan.formattedPrice} →`
-                          : `Continue to Payment — ${activePlan.formattedPrice} →`}
+                        {isIndia
+                          ? (language === 'fr-FR'
+                              ? `Continuer vers Razorpay — ${activePlan.formattedPrice} →`
+                              : `Continue with Razorpay — ${activePlan.formattedPrice} →`)
+                          : (language === 'fr-FR'
+                              ? `Continuer vers le paiement — ${activePlan.formattedPrice} →`
+                              : `Continue to Payment — ${activePlan.formattedPrice} →`)}
                       </span>
                     )}
                   </button>
 
-                  <div className="flex items-center justify-center gap-2 text-[10px] text-[#49454F]">
+                  <div className="flex flex-wrap items-center justify-center gap-2 text-[10px] text-[#49454F]">
                     <ShieldCheck className="w-3.5 h-3.5 text-emerald-600" />
                     <span>{language === 'fr-FR' ? 'Transaction chiffrée 256 bits conforme aux normes bancaires' : 'Encrypted 256-bit bank grade transaction'}</span>
-                    <span>•</span>
                     {onOpenRestore && (
-                      <button
-                        type="button"
-                        onClick={onOpenRestore}
-                        className="text-[#6750A4] hover:underline font-semibold cursor-pointer"
-                      >
-                        {t('settings.restorePurchase')}
-                      </button>
+                      <>
+                        <span>•</span>
+                        <button
+                          type="button"
+                          onClick={onOpenRestore}
+                          id="upgrade-restore-existing-btn"
+                          className="text-[#6750A4] hover:underline font-semibold cursor-pointer"
+                        >
+                          {language === 'fr-FR' ? 'Restaurer un compte existant' : 'Restore Existing Account'}
+                        </button>
+                      </>
                     )}
+                    <span>•</span>
+                    <a
+                      href={buildSupportMailto(activeUid, authUser?.email)}
+                      id="upgrade-support-email-link"
+                      className="inline-flex items-center gap-1 text-[#6750A4] hover:underline font-semibold"
+                    >
+                      <Mail className="w-3 h-3" />
+                      <span>{SUPPORT_EMAIL}</span>
+                    </a>
                   </div>
                 </div>
               )}

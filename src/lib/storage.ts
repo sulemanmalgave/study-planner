@@ -89,12 +89,21 @@ export function sanitizeSchema(state: any): DatabaseSchema {
       photoURL: state.profile?.photoURL || null,
       subscription: sub,
       aiUsage: state.profile?.aiUsage || fallback.profile.aiUsage,
-      language: (
-        (typeof window !== 'undefined' && (
-          localStorage.getItem('studyflow_user_selected_language') === 'fr-FR' ||
-          localStorage.getItem('studyflow_language') === 'fr-FR'
-        )) || state.profile?.language === 'fr-FR'
-      ) ? 'fr-FR' : (state.profile?.language || 'en'),
+      language: (() => {
+        try {
+          if (
+            typeof window !== 'undefined' && (
+              window.localStorage.getItem('studyflow_user_selected_language') === 'fr-FR' ||
+              window.localStorage.getItem('studyflow_language') === 'fr-FR'
+            )
+          ) {
+            return 'fr-FR';
+          }
+        } catch {
+          // Ignore storage access errors in private browsing or restricted WebViews.
+        }
+        return state.profile?.language === 'fr-FR' ? 'fr-FR' : (state.profile?.language || 'en');
+      })(),
     },
     courses: Array.isArray(state.courses) ? state.courses : [],
     timetable: Array.isArray(state.timetable) ? state.timetable : [],
@@ -180,7 +189,10 @@ export function loadClientState(): DatabaseSchema | null {
 /**
  * Persists the client database state to durable browser storage (Primary + Backup).
  */
-export function saveClientState(state: DatabaseSchema): void {
+export function saveClientState(
+  state: DatabaseSchema,
+  options?: { preserveEntitlementCache?: boolean }
+): void {
   if (typeof window === 'undefined' || !state) return;
 
   const currentUser = getLocalAuthUser();
@@ -212,10 +224,18 @@ export function saveClientState(state: DatabaseSchema): void {
   // 3. Dedicated entitlement persistence only when tied to a real authenticated userId
   if (clean.profile?.subscription && isRealUserId(resolvedUid)) {
     try {
-      saveStoredEntitlement(clean.profile.subscription, 'server', {
-        userId: resolvedUid,
-        userEmail: resolvedEmail,
-      });
+      const preserveOnInactive = Boolean(
+        options?.preserveEntitlementCache || clean.profile.subscription.source === 'cache'
+      );
+      saveStoredEntitlement(
+        clean.profile.subscription,
+        'server',
+        {
+          userId: resolvedUid,
+          userEmail: resolvedEmail,
+        },
+        { preserveOnInactive }
+      );
     } catch (e) {
       console.warn('[Storage] Failed to save entitlement:', e);
     }

@@ -270,7 +270,7 @@ export default function RestoreSubscriptionModal({
             setError(
               lastSpecificError ||
                 (language === 'fr-FR'
-                  ? 'Aucun achat vérifié trouvé sur cet appareil pour ce compte. Saisissez votre ID de transaction/commande PayPal ou Razorpay ci-dessous pour le lier définitivement.'
+                  ? 'Aucun achat vérifié trouvé sur cet appareil pour ce compte. Saisissez votre ID PayPal ou Razorpay ci-dessous pour le lier définitivement.'
                   : 'No active verified purchase reference was found on this device for your account. Enter your PayPal or Razorpay Payment/Order/Subscription ID below to verify and permanently link it.')
             );
             setIsLoading(false);
@@ -487,8 +487,8 @@ export default function RestoreSubscriptionModal({
         : 'e.g. pay_..., order_..., or sub_...';
     }
     return language === 'fr-FR'
-      ? 'ex. ID PayPal (30C2..., I-...) ou Razorpay (pay_..., order_...)'
-      : 'e.g. PayPal Transaction/Order/I-... or Razorpay pay_/order_/sub_';
+      ? 'ex. ID PayPal (30C2.../I-...) ou Razorpay (pay_...)'
+      : 'e.g. PayPal ID (30C2.../I-...) or Razorpay (pay_...)';
   };
 
   const providerOptions: Array<{ value: RestoreProviderOption; label: string }> = [
@@ -820,8 +820,14 @@ export default function RestoreSubscriptionModal({
                 />
                 <p className="text-[11px] text-[#49454F] leading-snug">
                   {language === 'fr-FR'
-                    ? 'Installé via le Microsoft Store ? Les achats intégrés utilisent PayPal (International) ou Razorpay (Inde) — saisissez votre reçu PayPal ou Razorpay ci-dessus.'
-                    : 'Installed from the Microsoft Store? In-app Premium upgrades use PayPal (International) or Razorpay (India) — enter your PayPal or Razorpay receipt ID above.'}
+                    ? 'PayPal (International), Razorpay (Inde) et Microsoft Store pris en charge.'
+                    : 'Supports PayPal (International), Razorpay (India), and Microsoft Store purchases.'}{' '}
+                  <a
+                    href="mailto:sulemanmalgave1@gmail.com?subject=Study%20Planner%20Restore%20Support"
+                    className="text-[#6750A4] hover:underline font-semibold"
+                  >
+                    sulemanmalgave1@gmail.com
+                  </a>
                 </p>
               </div>
 

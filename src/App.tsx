@@ -99,6 +99,7 @@ import {
   EntitlementResolutionState,
   deriveEntitlementState,
 } from './lib/entitlement';
+import { getSavedBillingCountry } from './lib/paymentConfig';
 
 export default function App() {
   const { t, language, setLanguage } = useTranslation();
@@ -170,6 +171,125 @@ export default function App() {
     };
   }, [authUser?.userId, authUser?.uid, authUser?.email]);
 
+  // Complete returning PayPal hosted checkout redirects (?paypal_checkout=success&token=ORDER_ID or ?paypal_subscription=success&subscription_id=I-...)
+  useEffect(() => {
+    if (!authUser || typeof window === 'undefined') return;
+    const params = new URLSearchParams(window.location.search);
+    const ppOrderStatus = params.get('paypal_checkout');
+    const ppSubStatus = params.get('paypal_subscription');
+    if (!ppOrderStatus && !ppSubStatus) return;
+
+    const cleanPayPalReturnUrl = () => {
+      const nextUrl = new URL(window.location.href);
+      for (const k of ['paypal_checkout', 'paypal_subscription', 'token', 'PayerID', 'subscription_id', 'ba_token', 'plan']) {
+        nextUrl.searchParams.delete(k);
+      }
+      window.history.replaceState({}, '', `${nextUrl.pathname}${nextUrl.search}${nextUrl.hash}`);
+    };
+
+    if (ppOrderStatus === 'cancelled' || ppSubStatus === 'cancelled') {
+      cleanPayPalReturnUrl();
+      return;
+    }
+
+    const uid = authUser.userId || authUser.uid;
+    if (!isRealUserId(uid)) return;
+
+    const headers: Record<string, string> = {
+      ...getAuthHeaders(),
+      'Content-Type': 'application/json',
+    };
+    if (uid) headers['x-user-id'] = uid;
+    if (authUser.email) headers['x-user-email'] = authUser.email;
+
+    const finalizeVerifiedSubscription = async (verifiedSub?: Subscription | null) => {
+      const detailed = await fetchAccountEntitlementDetailed(uid, authUser.email || undefined);
+      const effectiveSub =
+        (detailed.hasActiveSubscription && detailed.subscription && isEntitlementActive(detailed.subscription))
+          ? detailed.subscription
+          : verifiedSub;
+
+      if (effectiveSub && isEntitlementActive(effectiveSub)) {
+        saveStoredEntitlement(effectiveSub, 'server', {
+          userId: uid,
+          userEmail: authUser.email || undefined,
+        });
+        setDbState((prev) => {
+          if (!prev) return prev;
+          const next: DatabaseSchema = {
+            ...prev,
+            profile: {
+              ...prev.profile,
+              subscription: effectiveSub,
+            },
+          };
+          saveClientState(next);
+          return next;
+        });
+        setEntitlementState('verified_premium');
+      }
+    };
+
+    if (ppOrderStatus === 'success') {
+      const orderToken = (params.get('token') || params.get('orderId') || '').trim();
+      const planParam = (params.get('plan') || 'monthly').trim();
+      if (!orderToken) {
+        cleanPayPalReturnUrl();
+        return;
+      }
+      fetch('/api/subscription/verify-payment', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({
+          orderId: orderToken,
+          provider: 'paypal',
+          planType: planParam === 'yearly' || planParam === 'quarterly' ? planParam : 'monthly',
+          billingCountry: getSavedBillingCountry() || 'US',
+          userId: uid,
+          userEmail: authUser.email,
+        }),
+      })
+        .then(async (res) => {
+          const text = await res.text();
+          try { return res.ok ? JSON.parse(text) : null; } catch { return null; }
+        })
+        .then(async (data) => {
+          if (data?.subscription) {
+            await finalizeVerifiedSubscription(data.subscription);
+          }
+        })
+        .catch(() => {})
+        .finally(cleanPayPalReturnUrl);
+      return;
+    }
+
+    if (ppSubStatus === 'success') {
+      const subId = (params.get('subscription_id') || params.get('subscriptionId') || '').trim();
+      if (!subId) {
+        cleanPayPalReturnUrl();
+        return;
+      }
+      fetch('/api/subscription/paypal/activate-subscription', {
+        method: 'POST',
+        credentials: 'include',
+        headers,
+        body: JSON.stringify({ subscriptionId: subId }),
+      })
+        .then(async (res) => {
+          const text = await res.text();
+          try { return res.ok ? JSON.parse(text) : null; } catch { return null; }
+        })
+        .then(async (data) => {
+          if (data?.subscription) {
+            await finalizeVerifiedSubscription(data.subscription);
+          }
+        })
+        .catch(() => {})
+        .finally(cleanPayPalReturnUrl);
+    }
+  }, [authUser?.userId, authUser?.uid, authUser?.email]);
+
   // Check on mount if existing unmigrated data exists and needs account protection
   useEffect(() => {
     try {
@@ -198,7 +318,9 @@ export default function App() {
         if (authResult?.user) {
           const authUid = authResult.user.userId || authResult.user.uid;
           const authServerVerified = Boolean(
-            authResult.entitlementVerified !== false && !authResult.verificationUnavailable
+            authResult.entitlementVerified !== false &&
+            !authResult.verificationUnavailable &&
+            !authResult.unavailable
           );
           const cachedUserEntitlement = getStoredEntitlement(authUid);
           setAuthUser(authResult.user);
@@ -209,47 +331,74 @@ export default function App() {
             { serverVerified: authServerVerified, expectedUserId: authUid }
           );
           // Only overwrite/clear cached entitlement when server verification actually succeeded (never wipe on outage)
-          if (authServerVerified || isEntitlementActive(reconciledAuthSub)) {
+          if (authServerVerified) {
             saveStoredEntitlement(reconciledAuthSub, 'server', {
               userId: authUid,
               userEmail: authResult.user.email || undefined,
             });
+          } else if (isEntitlementActive(reconciledAuthSub)) {
+            saveStoredEntitlement(
+              reconciledAuthSub,
+              'server',
+              { userId: authUid, userEmail: authResult.user.email || undefined },
+              { preserveOnInactive: true }
+            );
           }
 
-          // Fetch authoritative user database state from server BEFORE unlocking UI
+          // Resolve BOTH /api/state AND /api/subscription/account-status before unlocking workspace/plan UI (zero Free Plan flash)
           try {
-            const res = await fetch('/api/state', {
-              credentials: 'include',
-              headers: getAuthHeaders(),
-            });
-            if (res.ok) {
-              const serverState = (await res.json()) as DatabaseSchema;
+            const [stateResult, accountEntitlementResult] = await Promise.all([
+              fetch('/api/state', {
+                credentials: 'include',
+                headers: getAuthHeaders(),
+              }).catch(() => null),
+              fetchAccountEntitlementDetailed(authUid, authResult.user.email || undefined).catch(() => ({
+                subscription: null,
+                verified: false,
+                unavailable: true,
+              })),
+            ]);
+
+            if (!isMounted) return;
+
+            const accountVerified = Boolean(
+              accountEntitlementResult.verified && !accountEntitlementResult.unavailable
+            );
+            const accountUnavailable = Boolean(accountEntitlementResult.unavailable);
+
+            if (stateResult && stateResult.ok) {
+              const serverState = (await stateResult.json()) as DatabaseSchema;
               const localState = loadClientState();
               const isSameRegisteredUser =
                 !localState?.profile?.userId ||
                 localState.profile.userId === authUid ||
                 localState.profile.userId.startsWith('anon_');
 
-              const merged = isSameRegisteredUser && hasMeaningfulData(localState) && !hasMeaningfulData(serverState)
-                ? mergeDatabaseStates(localState, serverState)
-                : sanitizeSchema(serverState);
+              const merged =
+                isSameRegisteredUser && hasMeaningfulData(localState) && !hasMeaningfulData(serverState)
+                  ? mergeDatabaseStates(localState, serverState)
+                  : sanitizeSchema(serverState);
 
-              let effectiveSub = isEntitlementActive(authResult.subscription)
-                ? authResult.subscription
-                : (serverState.profile?.subscription || authResult.subscription || null);
-              let effectiveVerified = authServerVerified;
-              let effectiveUnavailable = Boolean(authResult.verificationUnavailable);
+              let effectiveSub = accountEntitlementResult.subscription || null;
+              let effectiveVerified = accountVerified;
+              let effectiveUnavailable = accountUnavailable;
 
-              // If session check didn't carry an active subscription or was unavailable, verify directly against /api/subscription/account-status
               if (!isEntitlementActive(effectiveSub)) {
-                const detailed = await fetchAccountEntitlementDetailed(authUid, authResult.user.email || undefined);
-                if (detailed.verified && !detailed.unavailable) {
-                  effectiveSub = detailed.subscription;
-                  effectiveVerified = true;
-                  effectiveUnavailable = false;
-                } else if (detailed.unavailable) {
-                  effectiveVerified = false;
-                  effectiveUnavailable = true;
+                if (accountVerified) {
+                  // Authoritative account-status succeeded; only defer to session/workspace if they also verified active
+                  effectiveSub = isEntitlementActive(authResult.subscription)
+                    ? authResult.subscription
+                    : isEntitlementActive(serverState.profile?.subscription)
+                      ? serverState.profile.subscription
+                      : effectiveSub;
+                } else {
+                  // Outage on account-status: preserve active subscription from authResult, serverState, or local cache
+                  effectiveSub = isEntitlementActive(authResult.subscription)
+                    ? authResult.subscription
+                    : isEntitlementActive(serverState.profile?.subscription)
+                      ? serverState.profile.subscription
+                      : null;
+                  effectiveVerified = effectiveVerified || (authServerVerified && isEntitlementActive(effectiveSub));
                 }
               }
 
@@ -258,17 +407,27 @@ export default function App() {
                 getStoredEntitlement(authUid),
                 { serverVerified: effectiveVerified, expectedUserId: authUid }
               );
-              if (effectiveVerified || isEntitlementActive(merged.profile.subscription)) {
+
+              if (effectiveVerified && !effectiveUnavailable) {
                 saveStoredEntitlement(merged.profile.subscription, 'server', {
                   userId: authUid,
                   userEmail: authResult.user.email || undefined,
                 });
+              } else {
+                saveStoredEntitlement(
+                  merged.profile.subscription,
+                  'server',
+                  { userId: authUid, userEmail: authResult.user.email || undefined },
+                  { preserveOnInactive: true }
+                );
               }
+
               merged.profile.userId = authUid;
-              merged.profile.name = authResult.user.username || authResult.user.name || authResult.user.displayName || merged.profile.name;
+              merged.profile.name =
+                authResult.user.username || authResult.user.name || authResult.user.displayName || merged.profile.name;
               merged.profile.email = authResult.user.email || merged.profile.email;
               setDbState(merged);
-              saveClientState(merged);
+              saveClientState(merged, { preserveEntitlementCache: effectiveUnavailable || !effectiveVerified });
               setEntitlementState(
                 deriveEntitlementState({
                   isChecking: false,
@@ -278,21 +437,25 @@ export default function App() {
                 })
               );
             } else {
-              // Transient backend state fetch issue: fallback safely preserving user-scoped verified entitlement
+              // Temporary /api/state outage (503 / network error): keep cached workspace & active Premium cache untouched
               const fallbackBase = loadClientState() || getInitialClientState();
               fallbackBase.profile.userId = authUid;
+              const bestSubSource = accountVerified
+                ? accountEntitlementResult.subscription
+                : (authResult.subscription || fallbackBase.profile.subscription);
               fallbackBase.profile.subscription = reconcileSubscription(
-                authResult.subscription || fallbackBase.profile.subscription,
+                bestSubSource,
                 getStoredEntitlement(authUid),
-                { serverVerified: false, expectedUserId: authUid }
+                { serverVerified: accountVerified, expectedUserId: authUid }
               );
               setDbState(fallbackBase);
+              saveClientState(fallbackBase, { preserveEntitlementCache: !accountVerified || accountUnavailable });
               setEntitlementState(
                 deriveEntitlementState({
                   isChecking: false,
                   subscription: fallbackBase.profile.subscription,
-                  serverVerified: false,
-                  verificationUnavailable: true,
+                  serverVerified: accountVerified,
+                  verificationUnavailable: !accountVerified || true,
                 })
               );
             }
@@ -306,6 +469,7 @@ export default function App() {
               { serverVerified: false, expectedUserId: authUid }
             );
             setDbState(fallbackBase);
+            saveClientState(fallbackBase, { preserveEntitlementCache: true });
             setEntitlementState(
               deriveEntitlementState({
                 isChecking: false,
@@ -319,6 +483,7 @@ export default function App() {
           setAuthUser(null);
           clearLocalAuthUser();
           clearStoredEntitlement();
+          setDbState((prev) => prev || getInitialClientState());
           setEntitlementState('verified_free');
         }
       })
@@ -336,6 +501,7 @@ export default function App() {
               { serverVerified: false, expectedUserId: cachedUid }
             );
             setDbState(localCached);
+            saveClientState(localCached, { preserveEntitlementCache: true });
             setEntitlementState(
               deriveEntitlementState({
                 isChecking: false,
@@ -348,6 +514,7 @@ export default function App() {
             setAuthUser(null);
             clearLocalAuthUser();
             clearStoredEntitlement();
+            setDbState((prev) => prev || getInitialClientState());
             setEntitlementState('verified_free');
           }
         }
@@ -390,15 +557,16 @@ export default function App() {
       try {
         const detailed = await fetchAccountEntitlementDetailed(activeUid, authUser?.email || undefined);
         if (!detailed.verified || detailed.unavailable) {
+          setEntitlementState((prev) => (prev === 'verified_premium' ? prev : 'verification_unavailable'));
           return;
         }
+        const nextSub = reconcileSubscription(
+          detailed.subscription,
+          getStoredEntitlement(activeUid),
+          { serverVerified: true, expectedUserId: activeUid }
+        );
         setDbState((prev) => {
           if (!prev) return prev;
-          const nextSub = reconcileSubscription(
-            detailed.subscription,
-            getStoredEntitlement(activeUid),
-            { serverVerified: true, expectedUserId: activeUid }
-          );
           const updated: DatabaseSchema = {
             ...prev,
             profile: {
@@ -409,6 +577,14 @@ export default function App() {
           saveClientState(updated);
           return updated;
         });
+        setEntitlementState(
+          deriveEntitlementState({
+            isChecking: false,
+            subscription: nextSub,
+            serverVerified: true,
+            verificationUnavailable: false,
+          })
+        );
       } catch {
         // Preserve current state on transient outage
       } finally {
@@ -518,18 +694,27 @@ export default function App() {
             );
           }
 
-          if (verifiedForSave || isEntitlementActive(finalState.profile.subscription)) {
+          if (verifiedForSave && !isUnavailable) {
             saveStoredEntitlement(finalState.profile.subscription, 'server', {
               userId: authUid,
               userEmail: user.email || undefined,
             });
+          } else {
+            saveStoredEntitlement(
+              finalState.profile.subscription,
+              'server',
+              { userId: authUid, userEmail: user.email || undefined },
+              { preserveOnInactive: true }
+            );
           }
 
           finalState.profile.name = user.displayName || user.name || finalState.profile.name;
           finalState.profile.userId = authUid;
           setDbState(finalState);
-          saveClientState(finalState);
+          saveClientState(finalState, { preserveEntitlementCache: !verifiedForSave || isUnavailable });
           setAuthUser(user);
+          setIsLoading(false);
+          setDataReady(true);
           setEntitlementState(
             deriveEntitlementState({
               isChecking: false,
@@ -560,8 +745,10 @@ export default function App() {
         },
       };
       setDbState(next);
-      saveClientState(next);
+      saveClientState(next, { preserveEntitlementCache: true });
       setAuthUser(user);
+      setIsLoading(false);
+      setDataReady(true);
       setEntitlementState(
         deriveEntitlementState({
           isChecking: false,
@@ -635,17 +822,25 @@ export default function App() {
   const [limitType, setLimitType] = useState<'assignments' | 'exams' | 'notes' | 'courses' | 'timetables' | 'audioLectures' | 'studyMaterials'>('assignments');
 
   // Helper to persist state to LocalStorage (both primary & backup keys) and guarded Firestore
-  const persistState = async (newState: DatabaseSchema) => {
+  const persistState = async (
+    newState: DatabaseSchema,
+    options?: { preserveEntitlementCache?: boolean }
+  ) => {
     if (!newState) return;
-    saveClientState(newState);
+    saveClientState(newState, options);
 
     const uid = newState?.profile?.userId || authUser?.userId || authUser?.uid;
     const email = newState?.profile?.email || authUser?.email || undefined;
     if (newState?.profile?.subscription && isRealUserId(uid)) {
-      saveStoredEntitlement(newState.profile.subscription, 'server', {
-        userId: uid,
-        userEmail: email,
-      });
+      saveStoredEntitlement(
+        newState.profile.subscription,
+        'server',
+        {
+          userId: uid,
+          userEmail: email,
+        },
+        { preserveOnInactive: Boolean(options?.preserveEntitlementCache) }
+      );
     }
   };
 
@@ -698,12 +893,15 @@ export default function App() {
         const serverData = (await response.json()) as DatabaseSchema;
         const detailed = isRealUserId(currentUid)
           ? await fetchAccountEntitlementDetailed(currentUid, localUser?.email || authUser?.email || undefined)
-          : { subscription: serverData.profile?.subscription || null, verified: true };
+          : { subscription: serverData.profile?.subscription || null, verified: true, unavailable: false };
+
+        const verifiedNow = Boolean(detailed.verified && !detailed.unavailable);
+        const unavailableNow = Boolean(detailed.unavailable);
 
         serverData.profile.subscription = reconcileSubscription(
           detailed.subscription || serverData?.profile?.subscription,
           localEntitlement,
-          { serverVerified: detailed.verified, expectedUserId: currentUid }
+          { serverVerified: verifiedNow, expectedUserId: currentUid }
         );
 
         const localHas = hasMeaningfulData(localCached);
@@ -734,7 +932,15 @@ export default function App() {
           finalState.profile.userId = currentUid;
         }
         setDbState(finalState);
-        persistState(finalState);
+        persistState(finalState, { preserveEntitlementCache: unavailableNow || !verifiedNow });
+        setEntitlementState(
+          deriveEntitlementState({
+            isChecking: false,
+            subscription: finalState.profile.subscription,
+            serverVerified: verifiedNow,
+            verificationUnavailable: unavailableNow,
+          })
+        );
         return;
       }
 
@@ -752,7 +958,15 @@ export default function App() {
             );
             const finalState = localCached ? mergeDatabaseStates(localCached, firestoreData) : sanitizeSchema(firestoreData);
             setDbState(finalState);
-            persistState(finalState);
+            persistState(finalState, { preserveEntitlementCache: true });
+            setEntitlementState(
+              deriveEntitlementState({
+                isChecking: false,
+                subscription: finalState.profile.subscription,
+                serverVerified: false,
+                verificationUnavailable: true,
+              })
+            );
             return;
           }
         } catch (fErr) {
@@ -768,7 +982,15 @@ export default function App() {
           { serverVerified: false, expectedUserId: currentUid }
         );
         setDbState(localCached);
-        persistState(localCached);
+        persistState(localCached, { preserveEntitlementCache: true });
+        setEntitlementState(
+          deriveEntitlementState({
+            isChecking: false,
+            subscription: localCached.profile.subscription,
+            serverVerified: false,
+            verificationUnavailable: true,
+          })
+        );
         return;
       }
 
@@ -780,7 +1002,15 @@ export default function App() {
         { serverVerified: false, expectedUserId: currentUid }
       );
       setDbState(initialState);
-      persistState(initialState);
+      persistState(initialState, { preserveEntitlementCache: true });
+      setEntitlementState(
+        deriveEntitlementState({
+          isChecking: false,
+          subscription: initialState.profile.subscription,
+          serverVerified: false,
+          verificationUnavailable: true,
+        })
+      );
     } catch (err: any) {
       console.warn('Using initial fallback state:', err);
       const localEntitlement = isRealUserId(currentUid) ? getStoredEntitlement(currentUid) : null;
@@ -792,7 +1022,15 @@ export default function App() {
         { serverVerified: false, expectedUserId: currentUid }
       );
       setDbState(fallback);
-      persistState(fallback);
+      persistState(fallback, { preserveEntitlementCache: true });
+      setEntitlementState(
+        deriveEntitlementState({
+          isChecking: false,
+          subscription: fallback.profile.subscription,
+          serverVerified: false,
+          verificationUnavailable: true,
+        })
+      );
     } finally {
       setIsLoading(false);
       setDataReady(true);
@@ -802,7 +1040,10 @@ export default function App() {
   // Sync language with profile setting
   useEffect(() => {
     if (dbState?.profile?.language) {
-      const explicitUserSelected = typeof window !== 'undefined' ? localStorage.getItem('studyflow_user_selected_language') : null;
+      let explicitUserSelected: string | null = null;
+      try {
+        explicitUserSelected = typeof window !== 'undefined' ? localStorage.getItem('studyflow_user_selected_language') : null;
+      } catch {}
       if (explicitUserSelected === 'fr-FR') {
         if (language !== 'fr-FR') {
           setLanguage('fr-FR');
@@ -821,12 +1062,40 @@ export default function App() {
     }
   }, [dbState?.profile?.language]);
 
-  if (isLoading) {
+  // 1. Session & workspace/entitlement loading gate: hold initial workspace/plan render until resolved
+  if (isCheckingSession || isLoading) {
     return (
-      <div className="flex flex-col items-center justify-center min-h-screen bg-[#0a0f1d] text-white space-y-4" id="app-loading-spinner">
-        <Loader2 className="w-10 h-10 animate-spin text-blue-500" />
-        <p className="text-xs font-mono text-slate-400 uppercase tracking-widest animate-pulse">{t('app.loading')}</p>
+      <div className="min-h-screen bg-[#FDF7FF] flex flex-col items-center justify-center p-6 text-slate-800" id="study-planner-loading-screen">
+        <div className="flex flex-col items-center gap-4 text-center">
+          <img
+            src={`${(import.meta.env.BASE_URL || '/').replace(/\/$/, '')}/logo.png`}
+            alt="Study Planner"
+            className="w-14 h-14 rounded-2xl shadow-md border border-slate-200 object-cover"
+            onError={(e) => {
+              const target = e.currentTarget;
+              const base = (import.meta.env.BASE_URL || '/').replace(/\/$/, '');
+              if (!target.dataset.triedFallback) {
+                target.dataset.triedFallback = '1';
+                target.src = `${base}/logo.jpg`;
+              }
+            }}
+          />
+          <div className="flex items-center gap-2 text-slate-600 text-xs sm:text-sm font-semibold">
+            <Loader2 className="w-4 h-4 animate-spin text-[#6750A4]" />
+            <span>{language === 'fr-FR' ? 'Vérification de session Study Planner...' : 'Loading Study Planner...'}</span>
+          </div>
+        </div>
       </div>
+    );
+  }
+
+  // 2. Mandatory Authentication Gate: Every user must create an account or log in before accessing the app
+  if (!authUser) {
+    return (
+      <AuthScreen
+        onAuthSuccess={handleAuthSuccess}
+        initialMode={migrationSummary?.hasExistingData ? 'protect' : 'signup'}
+      />
     );
   }
 
@@ -1479,44 +1748,7 @@ export default function App() {
     });
   };
 
-  // 1. Session verification loading gate (fast, distraction-free)
-  if (isCheckingSession) {
-    return (
-      <div className="min-h-screen bg-[#FDF7FF] flex flex-col items-center justify-center p-6 text-slate-800" id="study-planner-loading-screen">
-        <div className="flex flex-col items-center gap-4 text-center">
-          <img
-            src={`${(import.meta.env.BASE_URL || '/').replace(/\/$/, '')}/logo.png`}
-            alt="Study Planner"
-            className="w-14 h-14 rounded-2xl shadow-md border border-slate-200 object-cover"
-            onError={(e) => {
-              const target = e.currentTarget;
-              const base = (import.meta.env.BASE_URL || '/').replace(/\/$/, '');
-              if (!target.dataset.triedFallback) {
-                target.dataset.triedFallback = '1';
-                target.src = `${base}/logo.jpg`;
-              }
-            }}
-          />
-          <div className="flex items-center gap-2 text-slate-600 text-xs sm:text-sm font-semibold">
-            <Loader2 className="w-4 h-4 animate-spin text-[#6750A4]" />
-            <span>{language === 'fr-FR' ? 'Vérification de session Study Planner...' : 'Loading Study Planner...'}</span>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
-  // 2. Mandatory Authentication Gate: Every user must create an account or log in before accessing the app
-  if (!authUser) {
-    return (
-      <AuthScreen
-        onAuthSuccess={handleAuthSuccess}
-        initialMode={migrationSummary?.hasExistingData ? 'protect' : 'signup'}
-      />
-    );
-  }
-
-  // Mobile pairing route handler
+  // Mobile pairing route handler (session & auth already verified above)
   if (pairingToken !== null || activeTab === 'mobile-pair') {
     return (
       <MobilePairingPage

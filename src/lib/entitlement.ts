@@ -1,4 +1,4 @@
-import { Subscription } from '../types';
+import type { Subscription } from '../types';
 import { getAuthHeaders, getLocalAuthUser } from './emailAuth';
 
 export const ENTITLEMENT_STORAGE_KEY = 'studyflow_premium_entitlement';
@@ -379,7 +379,8 @@ export function getDevicePurchaseReferences(expectedUserId?: string): DevicePurc
 export function saveStoredEntitlement(
   subscription: Subscription,
   source: 'payment' | 'restored' | 'cache' | 'server' = 'server',
-  userDetails?: { userId?: string; userEmail?: string }
+  userDetails?: { userId?: string; userEmail?: string },
+  options?: { preserveOnInactive?: boolean }
 ): void {
   if (typeof window === 'undefined' || typeof localStorage === 'undefined') {
     return;
@@ -396,6 +397,9 @@ export function saveStoredEntitlement(
 
     // Never persist simulated or inactive entitlements as active
     if (isSimulatedSubscription(subscription) || !isEntitlementActive(subscription) || source === 'cache') {
+      if (options?.preserveOnInactive) {
+        return;
+      }
       const existingRaw = localStorage.getItem(ENTITLEMENT_STORAGE_KEY);
       if (existingRaw) {
         try {
@@ -587,14 +591,22 @@ export async function fetchAccountEntitlementDetailed(
     if (userEmail) query.set('userEmail', userEmail);
 
     const authHeaders = getAuthHeaders();
-    const res = await fetch(`/api/subscription/account-status${query.toString() ? `?${query.toString()}` : ''}`, {
-      credentials: 'include',
-      headers: {
-        ...authHeaders,
-        ...(userId ? { 'x-user-id': userId } : {}),
-        ...(userEmail ? { 'x-user-email': userEmail } : {}),
-      },
-    });
+    const controller = typeof AbortController !== 'undefined' ? new AbortController() : null;
+    const timeoutId = controller ? setTimeout(() => controller.abort(), 12000) : null;
+    let res: Response;
+    try {
+      res = await fetch(`/api/subscription/account-status${query.toString() ? `?${query.toString()}` : ''}`, {
+        credentials: 'include',
+        headers: {
+          ...authHeaders,
+          ...(userId ? { 'x-user-id': userId } : {}),
+          ...(userEmail ? { 'x-user-email': userEmail } : {}),
+        },
+        ...(controller ? { signal: controller.signal } : {}),
+      });
+    } finally {
+      if (timeoutId) clearTimeout(timeoutId);
+    }
     if (!res.ok) {
       return { subscription: null, verified: false, unavailable: true };
     }
@@ -608,7 +620,7 @@ export async function fetchAccountEntitlementDetailed(
     } catch {
       return { subscription: null, verified: false, unavailable: true };
     }
-    if (!data || typeof data !== 'object' || data.verificationUnavailable) {
+    if (!data || typeof data !== 'object' || data.verificationUnavailable || data.unavailable) {
       return { subscription: null, verified: false, unavailable: true };
     }
     const reconciledSub = reconcileSubscription(

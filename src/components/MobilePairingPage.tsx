@@ -55,8 +55,10 @@ export default function MobilePairingPage({ token, onPairingComplete, onCancel }
 
     const verifyToken = async () => {
       try {
-        const res = await fetch(`/api/mobile-companion/verify-pairing-token?token=${token}`);
-        const data = await res.json();
+        const res = await fetch(`/api/mobile-companion/verify-pairing-token?token=${encodeURIComponent(token)}`);
+        const raw = await res.text();
+        let data: any = {};
+        try { data = raw ? JSON.parse(raw) : {}; } catch {}
 
         if (data.valid) {
           setStatus('valid');
@@ -89,10 +91,14 @@ export default function MobilePairingPage({ token, onPairingComplete, onCancel }
         }),
       });
 
-      const data = await res.json();
+      const raw = await res.text();
+      let data: any = {};
+      try { data = raw ? JSON.parse(raw) : {}; } catch {}
       if (res.ok && data.success) {
         if (data.deviceToken) {
-          localStorage.setItem('studyflow_mobile_device_token', data.deviceToken);
+          try {
+            localStorage.setItem('studyflow_mobile_device_token', data.deviceToken);
+          } catch {}
         }
         setStatus('connected');
       } else {

@@ -1,0 +1,8 @@
+{
+  "firestore": {
+    "databaseId": "ai-studio-digitalstudyplan-a183b499-a52b-4e90-89a5-3675da533a46",
+    "rules": "firestore.rules",
+    "edition": "ENTERPRISE",
+    "dataAccessMode": "FIRESTORE_NATIVE"
+  }
+}

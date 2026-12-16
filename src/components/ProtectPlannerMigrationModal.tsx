@@ -21,7 +21,7 @@ import {
 import { modalBackdropVariants, modalPanelVariants } from '../lib/animations';
 import { useTranslation } from '../lib/i18n';
 import { ExistingUserDataSummary, executeAtomicMigration } from '../lib/migration';
-import { handleSignIn, AuthUserProfile } from '../lib/emailAuth';
+import { handleSignIn, getAuthHeaders, AuthUserProfile } from '../lib/emailAuth';
 import { DatabaseSchema } from '../types';
 
 interface ProtectPlannerMigrationModalProps {
@@ -102,9 +102,11 @@ export default function ProtectPlannerMigrationModal({
         );
         setTimeout(async () => {
           setIsLoading(false);
-          // Fetch user state
+          // Fetch user state with verified session credentials
           const res = await fetch('/api/state', {
+            credentials: 'include',
             headers: {
+              ...getAuthHeaders(),
               'Content-Type': 'application/json',
               'x-user-id': authResult.user.userId || authResult.user.uid,
             },

@@ -674,7 +674,10 @@ export const translations: Record<Language, Record<string, string>> = {
     'premium.payWithRazorpay': 'Pay with Razorpay',
     'premium.internationalNotice': 'International payments processed securely via PayPal in USD',
     'premium.indiaNotice': 'Payments in India processed securely via Razorpay in INR',
-    'premium.completeInPaypal': 'Please complete payment in the PayPal window below:',
+    'premium.intlGatewayNotice': 'International payments ($1.99/mo or $19.99/yr) are processed securely in USD via PayPal.',
+    'premium.indiaGatewayNotice': 'India payments (₹99/mo or ₹999/yr) are processed securely in INR via Razorpay.',
+    'premium.completeInPaypal': 'Please complete payment via PayPal:',
+    'premium.paypalLoading': 'Loading PayPal checkout...',
 
     // Limit Dialog
     'limit.title': 'Free Plan Limit Reached',
@@ -1112,7 +1115,10 @@ export const translations: Record<Language, Record<string, string>> = {
     'premium.payWithRazorpay': 'Payer avec Razorpay',
     'premium.internationalNotice': 'Paiements internationaux traités en toute sécurité via PayPal en USD',
     'premium.indiaNotice': 'Paiements en Inde traités en toute sécurité via Razorpay en INR',
-    'premium.completeInPaypal': 'Veuillez finaliser le paiement dans la fenêtre PayPal ci-dessous :',
+    'premium.intlGatewayNotice': 'Les paiements internationaux (1,99 $/mois ou 19,99 $/an) sont traités en toute sécurité en USD via PayPal.',
+    'premium.indiaGatewayNotice': 'Les paiements en Inde (99 ₹/mois ou 999 ₹/an) sont traités en toute sécurité en INR via Razorpay.',
+    'premium.completeInPaypal': 'Veuillez finaliser le paiement via PayPal :',
+    'premium.paypalLoading': 'Chargement du paiement PayPal...',
 
     // Limit Dialog
     'limit.title': 'Limite du forfait gratuit atteinte',

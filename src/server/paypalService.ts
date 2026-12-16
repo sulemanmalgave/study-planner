@@ -65,6 +65,20 @@ export type FetchLike = typeof fetch;
 const MONTHLY_PRICE_USD = 1.99;
 const YEARLY_PRICE_USD = 19.99;
 
+export function buildPayPalInvoiceId(userId: string): string {
+  const cleanUid = String(userId || '').trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 64);
+  const rand = Math.random().toString(16).slice(2, 8);
+  return `sp_${cleanUid}_${Date.now()}_${rand}`;
+}
+
+export function extractPayPalUserIdFromInvoiceId(invoiceId?: string | null): string | null {
+  if (!invoiceId || typeof invoiceId !== 'string') return null;
+  const clean = invoiceId.trim();
+  if (!clean) return null;
+  const m = /^sp_(usr_[a-zA-Z0-9-]+?|[a-zA-Z0-9_-]{4,}?)(?:_\d{10,}(?:_[a-f0-9]+)?)?$/i.exec(clean);
+  return m?.[1] || null;
+}
+
 export function addPlanDuration(startIso: string, plan: 'monthly' | 'yearly'): string {
   const start = new Date(startIso);
   const baseMs = Number.isFinite(start.getTime()) ? start.getTime() : Date.now();
@@ -471,11 +485,13 @@ export async function verifyPayPalIdentifier(
           ? captureData.supplementary_data.related_ids.order_id.trim()
           : null;
 
-      // Best-effort parent order lookup to obtain payer email, payer ID, and custom_id
+      // Best-effort parent order lookup to obtain payer email, payer ID, and custom_id / invoice_id
       let payerEmail: string | null = null;
       let payerId: string | null = null;
       let customUserId: string | null =
-        typeof captureData.custom_id === 'string' ? captureData.custom_id.trim() : null;
+        (typeof captureData.custom_id === 'string' && captureData.custom_id.trim()) ||
+        extractPayPalUserIdFromInvoiceId(captureData.invoice_id) ||
+        null;
 
       if (relatedOrderId) {
         try {
@@ -496,8 +512,15 @@ export async function verifyPayPalIdentifier(
             if (typeof parentOrder.payer?.payer_id === 'string') {
               payerId = parentOrder.payer.payer_id.trim();
             }
-            if (!customUserId && typeof parentOrder.purchase_units?.[0]?.custom_id === 'string') {
-              customUserId = parentOrder.purchase_units[0].custom_id.trim();
+            if (!customUserId) {
+              const unitCustom =
+                typeof parentOrder.purchase_units?.[0]?.custom_id === 'string'
+                  ? parentOrder.purchase_units[0].custom_id.trim()
+                  : '';
+              const unitInvoiceUid = extractPayPalUserIdFromInvoiceId(
+                parentOrder.purchase_units?.[0]?.invoice_id
+              );
+              customUserId = unitCustom || unitInvoiceUid || null;
             }
           }
         } catch {
@@ -662,7 +685,11 @@ export async function verifyPayPalIdentifier(
           : null;
       const payerId =
         typeof orderData.payer?.payer_id === 'string' ? orderData.payer.payer_id.trim() : null;
-      const customUserId = typeof unit?.custom_id === 'string' ? unit.custom_id.trim() : null;
+      const customUserId =
+        (typeof unit?.custom_id === 'string' && unit.custom_id.trim()) ||
+        (typeof capture?.custom_id === 'string' && capture.custom_id.trim()) ||
+        extractPayPalUserIdFromInvoiceId(capture?.invoice_id || unit?.invoice_id) ||
+        null;
       const txId = capture?.id || orderData.id;
 
       if (!isEntitled) {
@@ -728,36 +755,13 @@ export async function verifyPayPalWebhookSignature(
   webhookEvent: Record<string, any>,
   creds: PayPalCredentials,
   fetchImpl: FetchLike = fetch
-): Promise<{ verified: boolean; code?: string; message?: string }> {
-  const webhookId = (creds.webhookId || '').trim();
-  if (!webhookId) {
-    return {
-      verified: false,
-      code: 'WEBHOOK_NOT_CONFIGURED',
-      message: 'PAYPAL_WEBHOOK_ID is not configured on the server.',
-    };
-  }
-
-  const getHeader = (name: string): string => {
-    const val = headers[name] ?? headers[name.toLowerCase()];
-    if (Array.isArray(val)) return (val[0] || '').trim();
-    return typeof val === 'string' ? val.trim() : '';
-  };
-
-  const transmissionId = getHeader('paypal-transmission-id');
-  const transmissionTime = getHeader('paypal-transmission-time');
-  const certUrl = getHeader('paypal-cert-url');
-  const authAlgo = getHeader('paypal-auth-algo');
-  const transmissionSig = getHeader('paypal-transmission-sig');
-
-  if (!transmissionId || !transmissionTime || !certUrl || !authAlgo || !transmissionSig) {
-    return {
-      verified: false,
-      code: 'MISSING_SIGNATURE_HEADERS',
-      message: 'Missing required PayPal webhook signature headers.',
-    };
-  }
-
+): Promise<{
+  verified: boolean;
+  verificationMethod?: 'cryptographic_signature' | 'direct_event_api' | 'direct_resource_api';
+  verifiedEvent?: Record<string, any>;
+  code?: string;
+  message?: string;
+}> {
   const tokenResult = await getPayPalAccessToken(creds, fetchImpl);
   if (!tokenResult.ok) {
     return {
@@ -767,49 +771,189 @@ export async function verifyPayPalWebhookSignature(
     };
   }
 
-  try {
-    const verifyRes = await fetchImpl(`${creds.apiBase}/v1/notifications/verify-webhook-signature`, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${tokenResult.accessToken}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify({
-        auth_algo: authAlgo,
-        cert_url: certUrl,
-        transmission_id: transmissionId,
-        transmission_sig: transmissionSig,
-        transmission_time: transmissionTime,
-        webhook_id: webhookId,
-        webhook_event: webhookEvent,
-      }),
-    });
+  const webhookId = (creds.webhookId || '').trim();
+  const eventId = String(webhookEvent?.id || '').trim();
+  const incomingType = String(webhookEvent?.event_type || '').toUpperCase().trim();
 
-    if (!verifyRes.ok) {
+  // Path A: Cryptographic webhook signature verification when PAYPAL_WEBHOOK_ID is configured
+  if (webhookId) {
+    const getHeader = (name: string): string => {
+      const val = headers[name] ?? headers[name.toLowerCase()];
+      if (Array.isArray(val)) return (val[0] || '').trim();
+      return typeof val === 'string' ? val.trim() : '';
+    };
+
+    const transmissionId = getHeader('paypal-transmission-id');
+    const transmissionTime = getHeader('paypal-transmission-time');
+    const certUrl = getHeader('paypal-cert-url');
+    const authAlgo = getHeader('paypal-auth-algo');
+    const transmissionSig = getHeader('paypal-transmission-sig');
+
+    if (!transmissionId || !transmissionTime || !certUrl || !authAlgo || !transmissionSig) {
       return {
         verified: false,
-        code: 'WEBHOOK_VERIFICATION_HTTP_ERROR',
-        message: `PayPal webhook verification returned HTTP ${verifyRes.status}.`,
+        code: 'MISSING_SIGNATURE_HEADERS',
+        message: 'Missing required PayPal webhook signature headers.',
       };
     }
 
-    const verifyData = (await verifyRes.json()) as any;
-    if (verifyData?.verification_status === 'SUCCESS') {
-      return { verified: true };
-    }
+    try {
+      const verifyRes = await fetchImpl(`${creds.apiBase}/v1/notifications/verify-webhook-signature`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${tokenResult.accessToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          auth_algo: authAlgo,
+          cert_url: certUrl,
+          transmission_id: transmissionId,
+          transmission_sig: transmissionSig,
+          transmission_time: transmissionTime,
+          webhook_id: webhookId,
+          webhook_event: webhookEvent,
+        }),
+      });
 
-    return {
-      verified: false,
-      code: 'INVALID_WEBHOOK_SIGNATURE',
-      message: `Webhook signature verification status: ${verifyData?.verification_status || 'FAILURE'}`,
-    };
-  } catch (err) {
-    return {
-      verified: false,
-      code: 'PAYPAL_UNAVAILABLE',
-      message: `PayPal webhook verification failed: ${(err as Error)?.message || 'network error'}`,
-    };
+      if (!verifyRes.ok) {
+        return {
+          verified: false,
+          code: verifyRes.status >= 500 || verifyRes.status === 429 ? 'PAYPAL_UNAVAILABLE' : 'WEBHOOK_VERIFICATION_HTTP_ERROR',
+          message: `PayPal webhook verification returned HTTP ${verifyRes.status}.`,
+        };
+      }
+
+      const verifyData = (await verifyRes.json()) as any;
+      if (verifyData?.verification_status === 'SUCCESS') {
+        return { verified: true, verificationMethod: 'cryptographic_signature' };
+      }
+
+      return {
+        verified: false,
+        code: 'INVALID_WEBHOOK_SIGNATURE',
+        message: `Webhook signature verification status: ${verifyData?.verification_status || 'FAILURE'}`,
+      };
+    } catch (err) {
+      return {
+        verified: false,
+        code: 'PAYPAL_UNAVAILABLE',
+        message: `PayPal webhook verification failed: ${(err as Error)?.message || 'network error'}`,
+      };
+    }
   }
+
+  // Path B: PAYPAL_WEBHOOK_ID not yet configured in environment -> log warning & verify directly via PayPal REST API
+  console.warn(
+    `[PayPal Webhook Warning] PAYPAL_WEBHOOK_ID is not set in environment variables — falling back to direct PayPal REST API verification for event "${eventId || 'unknown'}" (${incomingType || 'UNKNOWN'}).`
+  );
+
+  // 1. Authoritative lookup against /v1/notifications/webhook-events/{id}
+  if (eventId) {
+    try {
+      const eventRes = await fetchImpl(
+        `${creds.apiBase}/v1/notifications/webhook-events/${encodeURIComponent(eventId)}`,
+        {
+          headers: {
+            Authorization: `Bearer ${tokenResult.accessToken}`,
+            'Content-Type': 'application/json',
+          },
+        }
+      );
+
+      if (eventRes.ok) {
+        const verifiedEvent = (await eventRes.json()) as Record<string, any>;
+        const fetchedType = String(verifiedEvent?.event_type || '').toUpperCase().trim();
+        if (!incomingType || !fetchedType || fetchedType === incomingType) {
+          return {
+            verified: true,
+            verificationMethod: 'direct_event_api',
+            verifiedEvent,
+          };
+        }
+        return {
+          verified: false,
+          code: 'INVALID_WEBHOOK_SIGNATURE',
+          message: `PayPal webhook event type mismatch (${incomingType} vs ${fetchedType}).`,
+        };
+      }
+      if (eventRes.status >= 500 || eventRes.status === 429) {
+        return {
+          verified: false,
+          code: 'PAYPAL_UNAVAILABLE',
+          message: `PayPal webhook-events API returned HTTP ${eventRes.status}.`,
+        };
+      }
+    } catch (err) {
+      return {
+        verified: false,
+        code: 'PAYPAL_UNAVAILABLE',
+        message: `Direct PayPal webhook event verification failed: ${(err as Error)?.message || 'network error'}`,
+      };
+    }
+  }
+
+  // 2. Fallback direct resource verification (capture / order / subscription) against PayPal REST API
+  const resource = webhookEvent?.resource || {};
+  const subOrCaptureId = String(
+    resource?.billing_agreement_id ||
+      resource?.id ||
+      resource?.supplementary_data?.related_ids?.order_id ||
+      ''
+  ).trim();
+
+  if (subOrCaptureId) {
+    const directRes = await verifyPayPalIdentifier(subOrCaptureId, creds, { fetchImpl });
+    if (directRes.apiUnavailable) {
+      return {
+        verified: false,
+        code: 'PAYPAL_UNAVAILABLE',
+        message: directRes.message || 'PayPal REST API temporarily unavailable during webhook verification.',
+      };
+    }
+    if (directRes.record) {
+      // Confirm PayPal's live status supports the claimed lifecycle event before trusting any update
+      const liveStatus = directRes.record.subscriptionStatus;
+      const isValidLifecycle =
+        ((incomingType === 'PAYMENT.CAPTURE.COMPLETED' ||
+          incomingType === 'PAYMENT.SALE.COMPLETED' ||
+          incomingType === 'BILLING.SUBSCRIPTION.ACTIVATED' ||
+          incomingType === 'BILLING.SUBSCRIPTION.RENEWED' ||
+          incomingType === 'BILLING.SUBSCRIPTION.UPDATED') &&
+          liveStatus === 'active') ||
+        (incomingType === 'BILLING.SUBSCRIPTION.CANCELLED' && liveStatus === 'cancelled') ||
+        (incomingType === 'BILLING.SUBSCRIPTION.SUSPENDED' && liveStatus === 'suspended') ||
+        (incomingType === 'BILLING.SUBSCRIPTION.EXPIRED' && liveStatus === 'expired') ||
+        (incomingType === 'PAYMENT.CAPTURE.REFUNDED' && liveStatus === 'refunded') ||
+        (incomingType === 'PAYMENT.CAPTURE.REVERSED' && liveStatus === 'revoked');
+
+      if (isValidLifecycle) {
+        // Hydrate resource custom_id / amounts from the authoritative live PayPal API record
+        return {
+          verified: true,
+          verificationMethod: 'direct_resource_api',
+          verifiedEvent: {
+            ...webhookEvent,
+            resource: {
+              ...resource,
+              custom_id: directRes.record.customUserId || resource?.custom_id,
+              billing_info: {
+                ...(resource?.billing_info || {}),
+                ...(directRes.record.nextBillingDate
+                  ? { next_billing_time: directRes.record.nextBillingDate }
+                  : {}),
+              },
+            },
+          },
+        };
+      }
+    }
+  }
+
+  return {
+    verified: false,
+    code: 'INVALID_WEBHOOK_SIGNATURE',
+    message: 'Unable to verify PayPal webhook event via PAYPAL_WEBHOOK_ID or direct PayPal REST API lookup.',
+  };
 }
 
 /**
@@ -1130,9 +1274,11 @@ export async function processPayPalWebhookEvent(
   options: {
     platformAdapter?: PersistentPlatformAdapter;
     nowMs?: number;
+    fetchImpl?: FetchLike;
   } = {}
 ): Promise<WebhookProcessingResult> {
   const platform = options.platformAdapter || getActivePlatformAdapter();
+  const fetchImpl = options.fetchImpl || fetch;
   const nowMs = options.nowMs ?? Date.now();
   const eventId = String(event?.id || '').trim() || `pp_${Date.now()}`;
   const eventType = String(event?.event_type || '').toUpperCase().trim();
@@ -1269,10 +1415,25 @@ export async function processPayPalWebhookEvent(
     const currency = String(resource?.amount?.currency_code || 'USD').toUpperCase();
     const classified = classifyPayPalPlan({ grossAmount, currency });
     const purchaseDate = String(resource?.create_time || eventTimeIso);
-    const customUserId = typeof resource?.custom_id === 'string' ? resource.custom_id.trim() : '';
+    let customUserId =
+      (typeof resource?.custom_id === 'string' && resource.custom_id.trim()) ||
+      extractPayPalUserIdFromInvoiceId(resource?.invoice_id) ||
+      '';
+
+    if (!customUserId && relatedOrderId && platform.isConfigured) {
+      const pending = await platform.getPendingOrder(relatedOrderId).catch(() => null);
+      if (pending?.userId) {
+        customUserId = pending.userId.trim();
+      }
+    }
 
     const didUpdate = await applyByReference((existing, lock) => {
       const plan = classified.plan || existing?.plan || lock.plan || 'monthly';
+      const newDurationEnd = addPlanDuration(purchaseDate, plan === 'yearly' ? 'yearly' : 'monthly');
+      const existingExpMs = existing?.expiryDate ? new Date(existing.expiryDate).getTime() : 0;
+      const newExpMs = new Date(newDurationEnd).getTime();
+      const finalExpiry =
+        Number.isFinite(existingExpMs) && existingExpMs > newExpMs ? existing!.expiryDate : newDurationEnd;
       return {
         ...(existing || {}),
         userId: lock.userId,
@@ -1288,7 +1449,7 @@ export async function processPayPalWebhookEvent(
         paymentStatus: 'COMPLETED',
         subscriptionStatus: 'active',
         purchaseDate: existing?.purchaseDate || purchaseDate,
-        expiryDate: existing?.expiryDate || addPlanDuration(purchaseDate, plan === 'yearly' ? 'yearly' : 'monthly'),
+        expiryDate: finalExpiry,
         billingCountry: existing?.billingCountry || 'US',
         verifiedAt: new Date(nowMs).toISOString(),
         updatedAt: new Date(nowMs).toISOString(),
@@ -1347,30 +1508,93 @@ export async function processPayPalWebhookEvent(
         resource?.billing_info?.last_payment?.amount?.currency_code ||
         'USD'
     ).toUpperCase();
-    const classified = classifyPayPalPlan({
+    let classified = classifyPayPalPlan({
       grossAmount: rawAmount,
       currency: rawCurrency,
       billingPlanId,
       monthlyPlanId: creds.monthlyPlanId,
       yearlyPlanId: creds.yearlyPlanId,
     });
-    const nextBilling =
+    let nextBilling =
       typeof resource?.billing_info?.next_billing_time === 'string'
         ? resource.billing_info.next_billing_time
         : null;
-    const customUserId = typeof resource?.custom_id === 'string' ? resource.custom_id.trim() : '';
+    let customUserId =
+      (typeof resource?.custom_id === 'string' && resource.custom_id.trim()) ||
+      (typeof resource?.custom === 'string' && resource.custom.trim()) ||
+      extractPayPalUserIdFromInvoiceId(resource?.invoice_number || resource?.invoice_id) ||
+      '';
+    let resolvedPayerEmail =
+      typeof resource?.subscriber?.email_address === 'string'
+        ? resource.subscriber.email_address.trim().toLowerCase()
+        : null;
+    let resolvedPayerId =
+      typeof resource?.subscriber?.payer_id === 'string' ? resource.subscriber.payer_id.trim() : null;
+
+    if (!customUserId && subId && platform.isConfigured) {
+      const pending = await platform.getPendingOrder(subId).catch(() => null);
+      if (pending?.userId) {
+        customUserId = pending.userId.trim();
+      }
+    }
+
+    // Enrich missing plan, custom_id, or next_billing_time from live PayPal Subscription API on renewals/sales
+    if (
+      eventType !== 'BILLING.SUBSCRIPTION.CREATED' &&
+      subId &&
+      creds.clientId &&
+      creds.clientSecret &&
+      (!nextBilling || !classified.plan || !customUserId)
+    ) {
+      try {
+        const liveSub = await verifyPayPalIdentifier(subId, creds, { fetchImpl, nowMs });
+        if (liveSub.ok && liveSub.record) {
+          if (!classified.plan && (liveSub.record.plan === 'monthly' || liveSub.record.plan === 'yearly')) {
+            classified = { plan: liveSub.record.plan };
+          }
+          if (!nextBilling && liveSub.record.nextBillingDate) {
+            nextBilling = liveSub.record.nextBillingDate;
+          }
+          if (!customUserId && liveSub.record.customUserId) {
+            customUserId = liveSub.record.customUserId;
+          }
+          if (!resolvedPayerEmail && liveSub.record.payerEmail) {
+            resolvedPayerEmail = liveSub.record.payerEmail;
+          }
+          if (!resolvedPayerId && liveSub.record.payerId) {
+            resolvedPayerId = liveSub.record.payerId;
+          }
+        }
+      } catch {
+        // Non-fatal: proceed with webhook fields & existing lock
+      }
+    }
 
     // BILLING.SUBSCRIPTION.CREATED before activation is pending — never activate prematurely!
     if (eventType === 'BILLING.SUBSCRIPTION.CREATED' && String(resource?.status || '').toUpperCase() !== 'ACTIVE') {
       outcome = `Recorded pending PayPal subscription creation (${subId}).`;
     } else {
       const didUpdate = await applyByReference((existing, lock) => {
-        const plan = classified.plan || (existing?.plan === 'yearly' ? 'yearly' : existing?.plan === 'monthly' ? 'monthly' : lock.plan === 'yearly' ? 'yearly' : 'monthly');
+        const plan =
+          classified.plan ||
+          (existing?.plan === 'yearly'
+            ? 'yearly'
+            : existing?.plan === 'monthly'
+              ? 'monthly'
+              : lock.plan === 'yearly'
+                ? 'yearly'
+                : 'monthly');
+        const existingExpiryMs = new Date(existing?.expiryDate || 0).getTime();
+        const isRenewalEvent =
+          eventType === 'BILLING.SUBSCRIPTION.RENEWED' || eventType === 'PAYMENT.SALE.COMPLETED';
+        const renewalBaseIso =
+          isRenewalEvent && Number.isFinite(existingExpiryMs) && existingExpiryMs > nowMs
+            ? new Date(existingExpiryMs).toISOString()
+            : eventTimeIso;
         const computedExpiry =
           nextBilling && Number.isFinite(new Date(nextBilling).getTime())
             ? nextBilling
-            : addPlanDuration(eventTimeIso, plan);
-        const existingExpiryMs = new Date(existing?.expiryDate || 0).getTime();
+            : addPlanDuration(renewalBaseIso, plan);
         const computedExpiryMs = new Date(computedExpiry).getTime();
         const finalExpiry =
           Number.isFinite(existingExpiryMs) && existingExpiryMs > computedExpiryMs
@@ -1411,9 +1635,9 @@ export async function processPayPalWebhookEvent(
         const saved = await saveVerifiedEntitlement(
           {
             userId: customUserId,
-            userEmail: typeof resource?.subscriber?.email_address === 'string' ? resource.subscriber.email_address.trim().toLowerCase() : null,
-            payerEmail: typeof resource?.subscriber?.email_address === 'string' ? resource.subscriber.email_address.trim().toLowerCase() : null,
-            payerId: typeof resource?.subscriber?.payer_id === 'string' ? resource.subscriber.payer_id.trim() : null,
+            userEmail: resolvedPayerEmail,
+            payerEmail: resolvedPayerEmail,
+            payerId: resolvedPayerId,
             transactionId: subId,
             paypalSubscriptionId: subId,
             subscriptionId: subId,

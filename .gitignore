@@ -7,3 +7,11 @@ coverage/
 .env*
 !.env.example
 uploads/
+
+# Runtime local JSON snapshots (Cloud Firestore is the authoritative production store; never bundle into serverless deployments)
+users_db.json
+sessions_db.json
+subscriptions_ledger.json
+pending_orders.json
+server_db*.json
+repair_backups/

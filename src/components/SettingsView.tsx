@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Settings, User, Sparkles, RefreshCw, Check, Loader2, AlertCircle, Lock, RotateCcw, ShieldCheck, Globe, Bot, CheckCircle2 } from 'lucide-react';
+import { Settings, User, Sparkles, RefreshCw, Check, Loader2, AlertCircle, Lock, RotateCcw, ShieldCheck, Globe, Bot, CheckCircle2, Mail } from 'lucide-react';
 import { UserProfile } from '../types';
 import { AuthUserProfile } from '../lib/emailAuth';
 import EmailAuthCard from './EmailAuthCard';
@@ -485,6 +485,29 @@ export default function SettingsView({
                 )}
               </div>
             )}
+          </div>
+
+          {/* Billing & Support Contact */}
+          <div className="p-4 bg-[#F7F9FC] border border-[#E1E3E1] rounded-2xl space-y-2" id="settings-billing-support-card">
+            <div className="flex items-center gap-2 text-xs font-extrabold text-[#1D1B20] uppercase tracking-wider">
+              <Mail className="w-3.5 h-3.5 text-[#6750A4]" />
+              <span>{language === 'fr-FR' ? 'Aide & Support Facturation' : 'Billing & Account Support'}</span>
+            </div>
+            <p className="text-[11px] text-[#49454F] leading-relaxed">
+              {language === 'fr-FR'
+                ? 'Besoin d\'aide avec un achat PayPal, Razorpay, Microsoft Store ou la restauration de votre compte ?'
+                : 'Need help with a PayPal, Razorpay, Microsoft Store purchase, or account sync? Contact us directly:'}
+            </p>
+            <a
+              href={`mailto:sulemanmalgave1@gmail.com?subject=${encodeURIComponent('Study Planner Account & Billing Support')}&body=${encodeURIComponent(
+                `Hello Study Planner Support,\n\nAccount ID: ${authUser?.userId || authUser?.uid || 'Not signed in'}\nEmail: ${authUser?.email || ''}\n\nHow can we help:`
+              )}`}
+              id="settings-support-email-link"
+              className="inline-flex items-center gap-1.5 text-xs font-bold text-[#6750A4] hover:underline break-all"
+            >
+              <Mail className="w-3.5 h-3.5 shrink-0" />
+              <span>sulemanmalgave1@gmail.com</span>
+            </a>
           </div>
 
           {/* Backup Export */}

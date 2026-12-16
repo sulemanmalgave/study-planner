@@ -479,7 +479,13 @@ export async function runSafeMigration(
 
       planSummary.push(`[MIGRATE workspace] ${ws.userId} (courses=${mergedWorkspace.courses.length}, notes=${mergedWorkspace.notes.length})`);
       if (!options.dryRun) {
-        await targetPlatform.saveWorkspace(ws.userId, mergedWorkspace);
+        if (typeof targetPlatform.mergeAndSaveWorkspace === 'function') {
+          await targetPlatform.mergeAndSaveWorkspace(ws.userId, mergedWorkspace, {
+            authoritativeSubscription: mergedWorkspace.profile?.subscription || null,
+          });
+        } else {
+          await targetPlatform.saveWorkspace(ws.userId, mergedWorkspace);
+        }
       }
     }
 
@@ -514,13 +520,16 @@ export async function runSafeMigration(
       record.counts.subscriptionsProcessed += 1;
       planSummary.push(`[MIGRATE subscription] ${sub.userId} (${sub.paymentGateway}/${sub.plan})`);
       if (!options.dryRun) {
-        await targetSubscription.saveSubscription(sub);
-        await targetSubscription.saveTransactionLock({
+        const nowIso = new Date().toISOString();
+        const lockRecord = {
           transactionId: sub.transactionId,
+          subscriptionRecordId: sub.subscriptionRecordId,
           orderId: sub.orderId || null,
           captureId: sub.captureId || null,
           paypalSubscriptionId: sub.paypalSubscriptionId || null,
           razorpaySubscriptionId: sub.razorpaySubscriptionId || null,
+          microsoftStoreTransactionId: sub.microsoftStoreTransactionId || null,
+          microsoftStoreOrderId: sub.microsoftStoreOrderId || null,
           subscriptionId: sub.paypalSubscriptionId || sub.razorpaySubscriptionId || sub.subscriptionId || null,
           userId: sub.userId,
           userEmail: sub.userEmail || null,
@@ -528,18 +537,51 @@ export async function runSafeMigration(
           payerId: sub.payerId || null,
           payerEmail: sub.payerEmail || null,
           paymentGateway: sub.paymentGateway,
+          providerMode: sub.providerMode || null,
           plan: sub.plan,
           grossAmount: sub.grossAmount ?? null,
           currency: sub.currency || null,
           paymentStatus: sub.paymentStatus || null,
+          refundStatus: sub.refundStatus || 'none',
           subscriptionStatus: sub.subscriptionStatus,
           entitlementStatus: sub.entitlementStatus,
           purchaseDate: sub.purchaseDate,
           expiryDate: sub.expiryDate,
-          linkedAt: existingLock?.linkedAt || new Date().toISOString(),
-          updatedAt: new Date().toISOString(),
-        });
-        await targetSubscription.mergeWorkspaceSubscription(sub.userId, toClientSubscription(sub));
+          linkedAt: existingLock?.linkedAt || nowIso,
+          updatedAt: nowIso,
+        };
+        const clientSub = toClientSubscription(sub);
+        const candidateIds = Array.from(
+          new Set(
+            [
+              sub.transactionId,
+              sub.captureId,
+              sub.orderId,
+              sub.paypalSubscriptionId,
+              sub.razorpaySubscriptionId,
+              sub.subscriptionId,
+            ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
+          )
+        );
+        if (typeof targetSubscription.saveEntitlementAtomically === 'function') {
+          const atomicRes = await targetSubscription.saveEntitlementAtomically(
+            lockRecord,
+            sub,
+            clientSub,
+            candidateIds
+          );
+          if (!atomicRes.committed) {
+            record.counts.errorsCount += 1;
+            record.errors.push(
+              `Skipped transaction ${sub.transactionId}: already owned by ${atomicRes.conflictOwnerUserId}, refused reassign to ${sub.userId}`
+            );
+            continue;
+          }
+        } else {
+          await targetSubscription.saveSubscription(sub);
+          await targetSubscription.saveTransactionLock(lockRecord);
+          await targetSubscription.mergeWorkspaceSubscription(sub.userId, clientSub);
+        }
       }
     }
 

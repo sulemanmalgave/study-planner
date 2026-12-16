@@ -1,4 +1,4 @@
-import { Subscription } from '../types';
+import type { Subscription } from '../types';
 
 export type GatewayProvider = 'razorpay' | 'paypal';
 
@@ -140,8 +140,8 @@ export const GATEWAY_CONFIGS: Record<GatewayProvider, GatewayConfig> = {
     id: 'paypal',
     name: 'PayPal',
     badgeText: 'PayPal',
-    description: 'Secure global checkout with PayPal, Credit & Debit Cards',
-    supportedMethods: 'PayPal Account, Credit Cards, Debit Cards, Pay Later',
+    description: 'Fast, secure global checkout with PayPal balance, Cards, Venmo & Apple Pay',
+    supportedMethods: 'PayPal Balance, Credit & Debit Cards, International Payments',
   },
 };
 
