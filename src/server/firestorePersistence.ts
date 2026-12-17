@@ -3,7 +3,6 @@ import fs from 'fs';
 import path from 'path';
 import { getApps, initializeApp, cert, applicationDefault, type App as FirebaseAdminApp } from 'firebase-admin/app';
 import { getFirestore, type Firestore } from 'firebase-admin/firestore';
-import { getAuth } from 'firebase-admin/auth';
 import type { DatabaseSchema, Subscription, UserProfile } from '../types.js';
 
 export function isProductionRuntime(): boolean {
@@ -477,8 +476,97 @@ export function assertFirestoreProductionConfigured(): {
   };
 }
 
+let cachedSecureTokenCerts: { certs: Record<string, string>; expiresAtMs: number } | null = null;
+
+async function fetchFirebaseSecureTokenCerts(): Promise<Record<string, string>> {
+  const now = Date.now();
+  if (cachedSecureTokenCerts && now < cachedSecureTokenCerts.expiresAtMs) {
+    return cachedSecureTokenCerts.certs;
+  }
+  const certUrl = 'https://www.googleapis.com/robot/v1/metadata/x509/securetoken@system.gserviceaccount.com';
+  const res = await fetch(certUrl);
+  if (!res.ok) {
+    throw new Error(`Failed to fetch Google securetoken certificates (HTTP ${res.status})`);
+  }
+  const certs = (await res.json()) as Record<string, string>;
+  const cacheControl = res.headers.get('cache-control') || '';
+  const maxAgeMatch = cacheControl.match(/max-age=(\d+)/i);
+  const maxAgeSec = maxAgeMatch ? Math.max(60, Math.min(Number(maxAgeMatch[1]), 86400)) : 3600;
+  cachedSecureTokenCerts = {
+    certs,
+    expiresAtMs: now + maxAgeSec * 1000,
+  };
+  return certs;
+}
+
+async function verifyFirebaseIdTokenWithPublicCerts(
+  token: string,
+  expectedProjectId: string
+): Promise<{ valid: boolean; uid?: string; email?: string; name?: string; error?: string }> {
+  const parts = String(token || '').split('.');
+  if (parts.length !== 3) {
+    return { valid: false, error: 'Malformed Firebase ID token' };
+  }
+  const [headerB64, payloadB64, sigB64] = parts;
+  let header: any;
+  let payload: any;
+  try {
+    header = JSON.parse(Buffer.from(headerB64, 'base64url').toString('utf8'));
+    payload = JSON.parse(Buffer.from(payloadB64, 'base64url').toString('utf8'));
+  } catch {
+    return { valid: false, error: 'Invalid Firebase ID token encoding' };
+  }
+
+  if (header?.alg !== 'RS256' || typeof header?.kid !== 'string' || !header.kid.trim()) {
+    return { valid: false, error: 'Unsupported Firebase ID token algorithm or missing key id' };
+  }
+
+  const certs = await fetchFirebaseSecureTokenCerts();
+  const pem = certs[header.kid];
+  if (!pem) {
+    return { valid: false, error: 'Unknown Firebase signing key id' };
+  }
+
+  const verifier = crypto.createVerify('RSA-SHA256');
+  verifier.update(`${headerB64}.${payloadB64}`);
+  verifier.end();
+  const signatureOk = verifier.verify(pem, Buffer.from(sigB64, 'base64url'));
+  if (!signatureOk) {
+    return { valid: false, error: 'Invalid Firebase ID token signature' };
+  }
+
+  const nowSec = Math.floor(Date.now() / 1000);
+  if (typeof payload?.exp !== 'number' || payload.exp <= nowSec) {
+    return { valid: false, error: 'Firebase ID token expired' };
+  }
+  if (typeof payload?.iat !== 'number' || payload.iat > nowSec + 300) {
+    return { valid: false, error: 'Firebase ID token issued in the future' };
+  }
+  if (typeof payload?.auth_time !== 'number' || payload.auth_time > nowSec + 300) {
+    return { valid: false, error: 'Firebase ID token auth_time invalid' };
+  }
+  if (payload?.aud !== expectedProjectId) {
+    return { valid: false, error: 'Firebase ID token audience mismatch' };
+  }
+  if (payload?.iss !== `https://securetoken.google.com/${expectedProjectId}`) {
+    return { valid: false, error: 'Firebase ID token issuer mismatch' };
+  }
+  if (typeof payload?.sub !== 'string' || !payload.sub.trim() || payload.sub.length > 128) {
+    return { valid: false, error: 'Firebase ID token subject missing' };
+  }
+
+  return {
+    valid: true,
+    uid: payload.sub.trim(),
+    email: typeof payload.email === 'string' ? payload.email.trim().toLowerCase() : undefined,
+    name: typeof payload.name === 'string' ? payload.name.trim() : undefined,
+  };
+}
+
 /**
- * Cryptographically verifies a Firebase Auth ID token using Firebase Admin Auth.
+ * Cryptographically verifies a Firebase Auth ID token using Firebase Admin Auth
+ * (lazy-imported to avoid loading jwks-rsa at serverless startup, with an X.509 RS256 fallback
+ * if firebase-admin/auth module loading hits an ESM loader mismatch).
  * Never accepts unverified RS256 payloads.
  */
 export async function verifyFirebaseIdTokenWithAdmin(
@@ -488,8 +576,26 @@ export async function verifyFirebaseIdTokenWithAdmin(
   if (!adminApp) {
     return { valid: false, error: 'Firebase Admin Auth not configured' };
   }
+
+  let getAuthFn: ((app?: FirebaseAdminApp) => any) | null = null;
   try {
-    const decoded = await getAuth(adminApp).verifyIdToken(token, false);
+    const authMod = await import('firebase-admin/auth');
+    getAuthFn = authMod.getAuth;
+  } catch (importErr: any) {
+    const errMsg = String(importErr?.message || importErr || '');
+    if (importErr?.code === 'ERR_REQUIRE_ESM' || /ERR_REQUIRE_ESM|ES Module|not supported/i.test(errMsg)) {
+      try {
+        const expectedProjectId = String((adminApp.options as any)?.projectId || getPlatformProjectId()).trim();
+        return await verifyFirebaseIdTokenWithPublicCerts(token, expectedProjectId);
+      } catch (fallbackErr: any) {
+        return { valid: false, error: fallbackErr?.message || 'Invalid Firebase ID token' };
+      }
+    }
+    return { valid: false, error: errMsg || 'Failed to load Firebase Auth verifier' };
+  }
+
+  try {
+    const decoded = await getAuthFn(adminApp).verifyIdToken(token, false);
     return {
       valid: true,
       uid: decoded.uid,

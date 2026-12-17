@@ -1,8 +1,16 @@
 import fs from 'fs';
 import path from 'path';
-import { getStorage } from 'firebase-admin/storage';
-import { put as putVercelBlob, del as deleteVercelBlob } from '@vercel/blob';
+import type { App as FirebaseAdminApp } from 'firebase-admin/app';
 import { getSharedAdminApp, getPlatformStorageBucket, sanitizeDocId } from './firestorePersistence.js';
+
+async function getFirebaseStorageBucket(adminApp: FirebaseAdminApp, bucketName: string) {
+  const { getStorage } = await import('firebase-admin/storage');
+  return getStorage(adminApp).bucket(bucketName);
+}
+
+async function getVercelBlobClient() {
+  return import('@vercel/blob');
+}
 
 export type StorageBackendType = 'firebase_storage' | 'vercel_blob' | 'local_disk' | 'memory' | 'unconfigured';
 
@@ -139,7 +147,7 @@ function getDefaultStorageAdapter(): PersistentStorageAdapter {
             input.entityId,
             input.originalFileName
           );
-          const bucket = getStorage(adminApp).bucket(bucketName);
+          const bucket = await getFirebaseStorageBucket(adminApp, bucketName);
           const fileRef = bucket.file(storageKey);
           await fileRef.save(input.buffer, {
             resumable: false,
@@ -182,6 +190,7 @@ function getDefaultStorageAdapter(): PersistentStorageAdapter {
                 input.entityId,
                 input.originalFileName
               );
+              const { put: putVercelBlob } = await getVercelBlobClient();
               const blob = await putVercelBlob(storageKey, input.buffer, {
                 access: 'public',
                 contentType: input.mimeType || 'application/octet-stream',
@@ -218,7 +227,7 @@ function getDefaultStorageAdapter(): PersistentStorageAdapter {
       async read(storageKey: string, fallbackUrl?: string | null): Promise<StoredFileReadResult> {
         if (storageKey && !storageKey.startsWith('http')) {
           try {
-            const bucket = getStorage(adminApp).bucket(bucketName);
+            const bucket = await getFirebaseStorageBucket(adminApp, bucketName);
             const fileRef = bucket.file(storageKey);
             const [exists] = await fileRef.exists();
             if (exists) {
@@ -243,7 +252,7 @@ function getDefaultStorageAdapter(): PersistentStorageAdapter {
       async remove(storageKey?: string | null, storageUrl?: string | null): Promise<void> {
         if (storageKey && !storageKey.startsWith('http')) {
           try {
-            const bucket = getStorage(adminApp).bucket(bucketName);
+            const bucket = await getFirebaseStorageBucket(adminApp, bucketName);
             await bucket.file(storageKey).delete({ ignoreNotFound: true });
           } catch (err) {
             console.warn('[StorageService] Firebase Storage delete warning:', (err as Error)?.message);
@@ -251,6 +260,7 @@ function getDefaultStorageAdapter(): PersistentStorageAdapter {
         }
         if (blobToken && storageUrl && storageUrl.startsWith('http')) {
           try {
+            const { del: deleteVercelBlob } = await getVercelBlobClient();
             await deleteVercelBlob(storageUrl, { token: blobToken });
           } catch {
             // Non-fatal
@@ -273,6 +283,7 @@ function getDefaultStorageAdapter(): PersistentStorageAdapter {
             input.entityId,
             input.originalFileName
           );
+          const { put: putVercelBlob } = await getVercelBlobClient();
           const blob = await putVercelBlob(storageKey, input.buffer, {
             access: 'public',
             contentType: input.mimeType || 'application/octet-stream',
@@ -308,6 +319,7 @@ function getDefaultStorageAdapter(): PersistentStorageAdapter {
       async remove(_storageKey?: string | null, storageUrl?: string | null): Promise<void> {
         if (storageUrl && storageUrl.startsWith('http')) {
           try {
+            const { del: deleteVercelBlob } = await getVercelBlobClient();
             await deleteVercelBlob(storageUrl, { token: blobToken });
           } catch {
             // Non-fatal

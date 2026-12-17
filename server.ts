@@ -8,8 +8,6 @@ import multer from 'multer';
 import mammoth from 'mammoth';
 import Razorpay from 'razorpay';
 import { GoogleGenAI } from '@google/genai';
-import { put, del } from '@vercel/blob';
-import { handleUpload } from '@vercel/blob/client';
 import { FREE_PLAN_LIMITS, type DatabaseSchema, type UserProfile, type StudyMaterial, type Course } from './src/types.js';
 import {
   type CanonicalSubscriptionRecord,
@@ -5454,6 +5452,7 @@ Structure in clean Markdown:
         });
       }
 
+      const { handleUpload } = await import('@vercel/blob/client');
       const jsonResponse = await handleUpload({
         token: blobToken,
         body: req.body,

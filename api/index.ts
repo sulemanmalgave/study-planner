@@ -56,7 +56,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       }
     });
   } catch (bootstrapErr: any) {
-    console.error('[Vercel API] Serverless bootstrap error:', bootstrapErr?.message || bootstrapErr);
-    sendJsonError(res, 500, 'SERVER_ERROR', 'Unable to complete login right now. Please try again.');
+    console.error('[Vercel API] Serverless bootstrap error:', bootstrapErr?.stack || bootstrapErr?.message || bootstrapErr);
+    sendJsonError(res, 500, 'SERVER_ERROR', 'Service temporarily unavailable. Please try again.');
   }
 }
