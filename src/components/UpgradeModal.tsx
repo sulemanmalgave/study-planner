@@ -366,9 +366,9 @@ export default function UpgradeModal({
 
         if (cancelled) return;
 
-        const resolvedClientId = String(
-          cfg?.clientId || cfg?.paypalClientId || cfg?.PAYPAL_CLIENT_ID || envFallbackPayPalClientId || ''
-        ).trim();
+        const resolvedClientId = cfg
+          ? String(cfg?.clientId || cfg?.paypalClientId || cfg?.PAYPAL_CLIENT_ID || '').trim()
+          : String(envFallbackPayPalClientId || '').trim();
         const resolvedMode = String(cfg?.mode || cfg?.paypalMode || cfg?.PAYPAL_MODE || 'live').trim() || 'live';
         const resolvedRecurring = Boolean(cfg?.recurringAvailable ?? cfg?.paypalRecurringAvailable);
 

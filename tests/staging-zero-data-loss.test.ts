@@ -162,6 +162,11 @@ test('2. /api/health & /api/subscription/account-status report persistentStoreCo
   assert.equal(health.data.ephemeralFallbackDisabled, true);
   assert.equal(health.data.storageMode, 'firestore');
   assert.equal(health.data.databaseId, REQUIRED_DB_ID);
+  assert.ok(['live', 'sandbox'].includes(health.data.paypalMode));
+  assert.equal(typeof health.data.paypalApiBase, 'string');
+  assert.equal(typeof health.data.paypalOAuthReady, 'boolean');
+  assert.ok('paypalClientIdPrefix' in health.data);
+  assert.ok('paypalOAuthError' in health.data);
 });
 
 test('3. Zero data loss across Vercel cold starts, non-destructive empty syncs, logout/login, and multi-device sync', async () => {
@@ -418,15 +423,17 @@ test('4. Hardened PayPal checkout (custom_id/invoice_id), resilient webhook REST
   const prevClientSecret = process.env.PAYPAL_CLIENT_SECRET;
   const prevWebhookId = process.env.PAYPAL_WEBHOOK_ID;
   const prevMode = process.env.PAYPAL_MODE;
+  const prevViteClientId = process.env.VITE_PAYPAL_CLIENT_ID;
   const origFetch = globalThis.fetch;
 
-  process.env.PAYPAL_CLIENT_ID = 'paypal_test_client_id';
-  process.env.PAYPAL_CLIENT_SECRET = 'paypal_test_client_secret';
-  process.env.PAYPAL_MODE = 'sandbox';
+  process.env.PAYPAL_CLIENT_ID = '  paypal_test_client_id \n ';
+  process.env.PAYPAL_CLIENT_SECRET = ' paypal_test_client_secret\r\n ';
+  process.env.PAYPAL_MODE = ' sandbox ';
+  process.env.VITE_PAYPAL_CLIENT_ID = 'mismatched_vite_client_id';
   delete process.env.PAYPAL_WEBHOOK_ID;
 
   try {
-    // 0. /api/subscription/config & /api/subscription/paypal-config expose PayPal + Razorpay config cleanly
+    // 0. /api/subscription/config & /api/subscription/paypal-config expose trimmed PAYPAL_CLIENT_ID (never VITE_PAYPAL_CLIENT_ID)
     const cfgRes = await apiJson('/api/subscription/config');
     assert.equal(cfgRes.status, 200);
     assert.equal(cfgRes.data.intlGateway, 'paypal');
@@ -437,6 +444,7 @@ test('4. Hardened PayPal checkout (custom_id/invoice_id), resilient webhook REST
     assert.equal(ppCfgRes.status, 200);
     assert.equal(ppCfgRes.data.clientId, 'paypal_test_client_id');
     assert.equal(ppCfgRes.data.PAYPAL_CLIENT_ID, 'paypal_test_client_id');
+    assert.notEqual(ppCfgRes.data.clientId, 'mismatched_vite_client_id');
     assert.equal(ppCfgRes.data.mode, 'sandbox');
     assert.equal(ppCfgRes.data.PAYPAL_MODE, 'sandbox');
 
@@ -832,6 +840,8 @@ test('4. Hardened PayPal checkout (custom_id/invoice_id), resilient webhook REST
     else delete process.env.PAYPAL_WEBHOOK_ID;
     if (prevMode !== undefined) process.env.PAYPAL_MODE = prevMode;
     else delete process.env.PAYPAL_MODE;
+    if (prevViteClientId !== undefined) process.env.VITE_PAYPAL_CLIENT_ID = prevViteClientId;
+    else delete process.env.VITE_PAYPAL_CLIENT_ID;
   }
 });
 

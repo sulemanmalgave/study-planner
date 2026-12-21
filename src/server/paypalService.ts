@@ -137,21 +137,114 @@ export function classifyPayPalPlan(params: {
   };
 }
 
+export function cleanPayPalEnvValue(val?: string | null): string | undefined {
+  if (typeof val !== 'string') return undefined;
+  let clean = val.trim().replace(/(\\r|\\n|\\t|[\r\n\t])+/g, '').trim();
+  clean = clean.replace(/^["']+|["']+$/g, '').trim();
+  clean = clean.replace(/(\\r|\\n|\\t|[\r\n\t])+/g, '').trim();
+  return clean || undefined;
+}
+
+export function resolvePayPalApiConfig(raw: {
+  clientId?: string | null;
+  clientSecret?: string | null;
+  apiBase?: string | null;
+  mode?: string | null;
+  webhookId?: string | null;
+  monthlyPlanId?: string | null;
+  yearlyPlanId?: string | null;
+  nodeEnv?: string | null;
+}): PayPalCredentials {
+  const clientId = cleanPayPalEnvValue(raw.clientId);
+  const clientSecret = cleanPayPalEnvValue(raw.clientSecret);
+  const webhookId = cleanPayPalEnvValue(raw.webhookId);
+  const monthlyPlanId = cleanPayPalEnvValue(raw.monthlyPlanId);
+  const yearlyPlanId = cleanPayPalEnvValue(raw.yearlyPlanId);
+  const envMode = (cleanPayPalEnvValue(raw.mode) || '').toLowerCase();
+  let apiBase = cleanPayPalEnvValue(raw.apiBase);
+
+  const explicitLive = envMode === 'live' || envMode === 'production';
+  const explicitSandbox = envMode === 'sandbox' || envMode === 'test';
+
+  if (explicitLive) {
+    // Enforce live PayPal endpoint whenever apiBase is unset, missing api-m., or accidentally pointing to sandbox
+    if (!apiBase || !apiBase.includes('api-m.') || apiBase.includes('sandbox.paypal.com')) {
+      apiBase = 'https://api-m.paypal.com';
+    }
+  } else if (explicitSandbox) {
+    if (!apiBase || !apiBase.includes('api-m.') || !apiBase.includes('sandbox.paypal.com')) {
+      apiBase = 'https://api-m.sandbox.paypal.com';
+    }
+  } else if (!apiBase) {
+    apiBase =
+      cleanPayPalEnvValue(raw.nodeEnv)?.toLowerCase() === 'production'
+        ? 'https://api-m.paypal.com'
+        : 'https://api-m.sandbox.paypal.com';
+  }
+
+  apiBase = apiBase.replace(/\/+$/, '');
+  if (apiBase === 'https://api.paypal.com' || apiBase === 'http://api-m.paypal.com' || apiBase === 'http://api.paypal.com') {
+    apiBase = 'https://api-m.paypal.com';
+  } else if (
+    apiBase === 'https://api.sandbox.paypal.com' ||
+    apiBase === 'http://api-m.sandbox.paypal.com' ||
+    apiBase === 'http://api.sandbox.paypal.com'
+  ) {
+    apiBase = 'https://api-m.sandbox.paypal.com';
+  }
+
+  const isLive = explicitLive || (!explicitSandbox && apiBase.includes('api-m.paypal.com') && !apiBase.includes('sandbox'));
+  const mode: 'live' | 'sandbox' = isLive ? 'live' : 'sandbox';
+
+  return {
+    clientId,
+    clientSecret,
+    apiBase,
+    mode,
+    webhookId,
+    monthlyPlanId,
+    yearlyPlanId,
+  };
+}
+
 export async function getPayPalAccessToken(
   creds: PayPalCredentials,
   fetchImpl: FetchLike = fetch
-): Promise<{ ok: true; accessToken: string } | { ok: false; apiUnavailable: boolean; message: string }> {
-  if (!creds.clientId || !creds.clientSecret) {
+): Promise<
+  | { ok: true; accessToken: string }
+  | {
+      ok: false;
+      apiUnavailable: boolean;
+      message: string;
+      status?: number;
+      errorCode?: string;
+      errorDescription?: string;
+    }
+> {
+  const normalized = resolvePayPalApiConfig({
+    clientId: creds.clientId,
+    clientSecret: creds.clientSecret,
+    apiBase: creds.apiBase,
+    mode: creds.mode,
+    webhookId: creds.webhookId,
+    monthlyPlanId: creds.monthlyPlanId,
+    yearlyPlanId: creds.yearlyPlanId,
+    nodeEnv: process.env.NODE_ENV,
+  });
+
+  if (!normalized.clientId || !normalized.clientSecret) {
     return {
       ok: false,
       apiUnavailable: true,
+      errorCode: 'PAYPAL_CONFIG_MISSING',
+      errorDescription: 'PayPal API credentials are not configured on the server.',
       message: 'PayPal API credentials are not configured on the server.',
     };
   }
 
   try {
-    const auth = Buffer.from(`${creds.clientId}:${creds.clientSecret}`).toString('base64');
-    const res = await fetchImpl(`${creds.apiBase}/v1/oauth2/token`, {
+    const auth = Buffer.from(`${normalized.clientId}:${normalized.clientSecret}`).toString('base64');
+    const res = await fetchImpl(`${normalized.apiBase}/v1/oauth2/token`, {
       method: 'POST',
       headers: {
         Authorization: `Basic ${auth}`,
@@ -161,10 +254,37 @@ export async function getPayPalAccessToken(
     });
 
     if (!res.ok) {
+      let errorCode: string | undefined;
+      let errorDescription: string | undefined;
+      try {
+        const rawErr = await res.text();
+        if (rawErr) {
+          try {
+            const parsed = JSON.parse(rawErr) as any;
+            errorCode = typeof parsed?.error === 'string' ? parsed.error : undefined;
+            errorDescription =
+              typeof parsed?.error_description === 'string'
+                ? parsed.error_description
+                : typeof parsed?.message === 'string'
+                  ? parsed.message
+                  : rawErr;
+          } catch {
+            errorDescription = rawErr.slice(0, 300);
+          }
+        }
+      } catch {
+        // Ignore error body read failure
+      }
+      const detail = errorDescription || errorCode;
       return {
         ok: false,
         apiUnavailable: res.status >= 500 || res.status === 429 || res.status === 401,
-        message: `PayPal OAuth failed with HTTP ${res.status}`,
+        status: res.status,
+        errorCode,
+        errorDescription,
+        message: detail
+          ? `PayPal OAuth failed with HTTP ${res.status}${errorCode ? ` (${errorCode})` : ''}: ${errorDescription || detail}`
+          : `PayPal OAuth failed with HTTP ${res.status}`,
       };
     }
 

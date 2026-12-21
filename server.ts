@@ -24,6 +24,9 @@ import {
   toClientSubscription,
 } from './src/server/subscriptionStore.js';
 import {
+  cleanPayPalEnvValue,
+  resolvePayPalApiConfig,
+  getPayPalAccessToken,
   verifyPayPalIdentifier,
   searchPayPalTransactionByEmail,
   verifyPayPalWebhookSignature,
@@ -700,46 +703,36 @@ const getRazorpayCredentials = () => {
   return { keyId, keySecret };
 };
 
-const getPaypalCredentials = (): PayPalCredentials => {
-  const clientId = sanitizeEnvVar(process.env.PAYPAL_CLIENT_ID);
-  const clientSecret = sanitizeEnvVar(process.env.PAYPAL_CLIENT_SECRET);
-  let apiBase = sanitizeEnvVar(process.env.PAYPAL_API_BASE);
-  const envMode = (process.env.PAYPAL_MODE || process.env.PAYPAL_ENV || '').toLowerCase();
-  const webhookId = sanitizeEnvVar(process.env.PAYPAL_WEBHOOK_ID);
-  const monthlyPlanId = sanitizeEnvVar(process.env.PAYPAL_MONTHLY_PLAN_ID);
-  const yearlyPlanId = sanitizeEnvVar(process.env.PAYPAL_YEARLY_PLAN_ID);
-
-  if (!apiBase) {
-    if (envMode === 'live' || envMode === 'production') {
-      apiBase = 'https://api-m.paypal.com';
-    } else if (envMode === 'sandbox') {
-      apiBase = 'https://api-m.sandbox.paypal.com';
-    } else {
-      if (process.env.NODE_ENV === 'production' && envMode !== 'sandbox') {
-        apiBase = 'https://api-m.paypal.com';
-      } else {
-        apiBase = 'https://api-m.sandbox.paypal.com';
-      }
-    }
-  }
-
-  // Remove trailing slashes
-  apiBase = apiBase.replace(/\/+$/, '');
-
-  const isLive = apiBase.includes('api-m.paypal.com') && !apiBase.includes('sandbox');
-  const mode = isLive ? 'live' : 'sandbox';
-
-  return { clientId, clientSecret, apiBase, mode, webhookId, monthlyPlanId, yearlyPlanId };
-};
+const getPaypalCredentials = (): PayPalCredentials =>
+  resolvePayPalApiConfig({
+    clientId: process.env.PAYPAL_CLIENT_ID,
+    clientSecret: process.env.PAYPAL_CLIENT_SECRET,
+    apiBase: process.env.PAYPAL_API_BASE,
+    mode: process.env.PAYPAL_MODE || process.env.PAYPAL_ENV,
+    webhookId: process.env.PAYPAL_WEBHOOK_ID,
+    monthlyPlanId: process.env.PAYPAL_MONTHLY_PLAN_ID,
+    yearlyPlanId: process.env.PAYPAL_YEARLY_PLAN_ID,
+    nodeEnv: process.env.NODE_ENV,
+  });
 
 async function fetchPaypalAccessToken(clientId: string, clientSecret: string, apiBase: string): Promise<string> {
-  const hasClientId = Boolean(clientId && clientId.length > 0);
-  const hasClientSecret = Boolean(clientSecret && clientSecret.length > 0);
-  const mode = apiBase.includes('sandbox') ? 'sandbox' : 'live';
+  const cleanCreds = resolvePayPalApiConfig({
+    clientId,
+    clientSecret,
+    apiBase,
+    mode: process.env.PAYPAL_MODE || process.env.PAYPAL_ENV,
+    nodeEnv: process.env.NODE_ENV,
+  });
+  const cleanClientId = cleanCreds.clientId || '';
+  const cleanClientSecret = cleanCreds.clientSecret || '';
+  const cleanApiBase = cleanCreds.apiBase;
+  const hasClientId = Boolean(cleanClientId.length > 0);
+  const hasClientSecret = Boolean(cleanClientSecret.length > 0);
+  const mode = cleanCreds.mode;
 
-  console.log(`[PayPal Audit] Environment Mode: ${mode.toUpperCase()} | API Base URL: ${apiBase}`);
-  console.log(`[PayPal Audit] PAYPAL_CLIENT_ID Present: ${hasClientId} (Length: ${clientId?.length || 0})`);
-  console.log(`[PayPal Audit] PAYPAL_CLIENT_SECRET Present: ${hasClientSecret} (Length: ${clientSecret?.length || 0})`);
+  console.log(`[PayPal Audit] Environment Mode: ${mode.toUpperCase()} | API Base URL: ${cleanApiBase}`);
+  console.log(`[PayPal Audit] PAYPAL_CLIENT_ID Present: ${hasClientId} (Length: ${cleanClientId.length})`);
+  console.log(`[PayPal Audit] PAYPAL_CLIENT_SECRET Present: ${hasClientSecret} (Length: ${cleanClientSecret.length})`);
 
   if (!hasClientId || !hasClientSecret) {
     const missing: string[] = [];
@@ -754,16 +747,8 @@ async function fetchPaypalAccessToken(clientId: string, clientSecret: string, ap
     throw err;
   }
 
-  // Validate URL match for sandbox / live
-  if (mode === 'live' && apiBase !== 'https://api-m.paypal.com') {
-    console.warn(`[PayPal Warning] Live mode active but apiBase is ${apiBase}`);
-  }
-  if (mode === 'sandbox' && apiBase !== 'https://api-m.sandbox.paypal.com') {
-    console.warn(`[PayPal Warning] Sandbox mode active but apiBase is ${apiBase}`);
-  }
-
-  const auth = Buffer.from(`${clientId}:${clientSecret}`).toString('base64');
-  const tokenUrl = `${apiBase}/v1/oauth2/token`;
+  const auth = Buffer.from(`${cleanClientId}:${cleanClientSecret}`).toString('base64');
+  const tokenUrl = `${cleanApiBase}/v1/oauth2/token`;
 
   console.log(`[PayPal OAuth Request] POST ${tokenUrl}`);
   const response = await fetch(tokenUrl, {
@@ -789,7 +774,7 @@ async function fetchPaypalAccessToken(clientId: string, clientSecret: string, ap
     err.description = errDesc;
     err.status = response.status;
     err.suggestedFix = response.status === 401 
-      ? `Verify that PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET are valid and match the ${mode.toUpperCase()} environment (${apiBase}).`
+      ? `Verify that PAYPAL_CLIENT_ID and PAYPAL_CLIENT_SECRET are valid and match the ${mode.toUpperCase()} environment (${cleanApiBase}).`
       : 'Verify network connectivity and PayPal API availability.';
     throw err;
   }
@@ -3701,6 +3686,45 @@ app.get('/api/health', async (_req, res) => {
     unavailable = true;
   }
 
+  const paypalCreds = getPaypalCredentials();
+  const paypalMode = paypalCreds.mode;
+  const paypalApiBase = paypalCreds.apiBase;
+  const paypalClientIdPrefix = paypalCreds.clientId ? paypalCreds.clientId.slice(0, 6) : null;
+  let paypalOAuthReady = false;
+  let paypalOAuthError: string | null = null;
+
+  if (paypalCreds.clientId && paypalCreds.clientSecret) {
+    try {
+      const oauthProbe = await Promise.race([
+        getPayPalAccessToken(paypalCreds),
+        new Promise<{ ok: false; apiUnavailable: boolean; message: string; errorDescription?: string }>((resolve) =>
+          setTimeout(
+            () =>
+              resolve({
+                ok: false,
+                apiUnavailable: true,
+                errorDescription: 'PayPal OAuth health check timed out after 4000ms',
+                message: 'PayPal OAuth health check timed out after 4000ms',
+              }),
+            4000
+          )
+        ),
+      ]);
+      paypalOAuthReady = Boolean(oauthProbe.ok);
+      paypalOAuthError = oauthProbe.ok
+        ? null
+        : oauthProbe.errorDescription || oauthProbe.message || 'PayPal OAuth verification failed';
+    } catch (ppProbeErr: any) {
+      paypalOAuthReady = false;
+      paypalOAuthError = ppProbeErr?.message || 'PayPal OAuth probe failed';
+    }
+  } else {
+    const missingPp: string[] = [];
+    if (!paypalCreds.clientId) missingPp.push('PAYPAL_CLIENT_ID');
+    if (!paypalCreds.clientSecret) missingPp.push('PAYPAL_CLIENT_SECRET');
+    paypalOAuthError = `Missing PayPal credentials: ${missingPp.join(', ')}`;
+  }
+
   const healthy =
     persistentStoreConfigured &&
     authSecretConfigured &&
@@ -3717,7 +3741,12 @@ app.get('/api/health', async (_req, res) => {
     ephemeralFallbackDisabled: isFirestoreAuthoritativeMode(),
     storageMode: isFirestoreAuthoritativeMode() ? 'firestore' : 'local_dev',
     databaseId: persistentStatus.databaseId || getPlatformDatabaseId(),
-    objectStorageProvider: objectStorage.provider,
+    objectStorageProvider: objectStorage.primaryBackend,
+    paypalMode,
+    paypalApiBase,
+    paypalClientIdPrefix,
+    paypalOAuthReady,
+    paypalOAuthError,
   });
 });
 
@@ -8018,11 +8047,12 @@ Format cleanly in Markdown with bullet points:
 
   const buildPayPalPublicConfig = () => {
     const paypalCreds = getPaypalCredentials();
-    const paypalCid = sanitizeEnvVar(paypalCreds.clientId || process.env.VITE_PAYPAL_CLIENT_ID || '');
+    // Always return the exact trimmed PAYPAL_CLIENT_ID used by backend OAuth (never fall back to a mismatched VITE_PAYPAL_CLIENT_ID)
+    const paypalCid = cleanPayPalEnvValue(paypalCreds.clientId) || '';
     const paypalMode = paypalCreds.mode;
     const razorpayKey = sanitizeEnvVar(process.env.RAZORPAY_KEY_ID || process.env.VITE_RAZORPAY_KEY_ID || '');
-    const paypalMonthlyPlanId = sanitizeEnvVar(paypalCreds.monthlyPlanId || '');
-    const paypalYearlyPlanId = sanitizeEnvVar(paypalCreds.yearlyPlanId || '');
+    const paypalMonthlyPlanId = cleanPayPalEnvValue(paypalCreds.monthlyPlanId) || '';
+    const paypalYearlyPlanId = cleanPayPalEnvValue(paypalCreds.yearlyPlanId) || '';
     const paypalRecurringAvailable = Boolean(paypalCid && paypalMonthlyPlanId && paypalYearlyPlanId);
 
     return {
