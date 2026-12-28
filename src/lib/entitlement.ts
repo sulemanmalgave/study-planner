@@ -104,6 +104,8 @@ export function hasPaymentVerificationReference(sub?: Subscription | null): bool
     sub.captureId,
     sub.razorpaySubscriptionId,
     sub.paypalSubscriptionId,
+    sub.microsoftStoreTransactionId,
+    sub.microsoftStoreOrderId,
     sub.orderId,
   ];
 
@@ -342,6 +344,8 @@ export function getDevicePurchaseReferences(expectedUserId?: string): DevicePurc
     addRef(sub.captureId, provider);
     addRef(sub.paypalSubscriptionId, 'paypal');
     addRef(sub.razorpaySubscriptionId, 'razorpay');
+    addRef(sub.microsoftStoreTransactionId, 'microsoft_store');
+    addRef(sub.microsoftStoreOrderId, 'microsoft_store');
     addRef(sub.subscriptionId, provider);
     addRef(sub.orderId, provider);
     addRef(sub.paymentId, provider);
@@ -570,6 +574,7 @@ export async function syncEntitlementToBackend(
 
 export interface BackendEntitlementResult {
   subscription: Subscription | null;
+  hasActiveSubscription?: boolean;
   verified: boolean;
   unavailable?: boolean;
 }
@@ -583,7 +588,7 @@ export async function fetchAccountEntitlementDetailed(
   userEmail?: string
 ): Promise<BackendEntitlementResult> {
   if (!isRealUserId(userId)) {
-    return { subscription: null, verified: true };
+    return { subscription: null, hasActiveSubscription: false, verified: true };
   }
   try {
     const query = new URLSearchParams();
@@ -608,20 +613,20 @@ export async function fetchAccountEntitlementDetailed(
       if (timeoutId) clearTimeout(timeoutId);
     }
     if (!res.ok) {
-      return { subscription: null, verified: false, unavailable: true };
+      return { subscription: null, hasActiveSubscription: false, verified: false, unavailable: true };
     }
     const contentType = (res.headers.get('content-type') || '').toLowerCase();
     if (!contentType.includes('application/json') && !contentType.includes('+json')) {
-      return { subscription: null, verified: false, unavailable: true };
+      return { subscription: null, hasActiveSubscription: false, verified: false, unavailable: true };
     }
     let data: any = null;
     try {
       data = await res.json();
     } catch {
-      return { subscription: null, verified: false, unavailable: true };
+      return { subscription: null, hasActiveSubscription: false, verified: false, unavailable: true };
     }
-    if (!data || typeof data !== 'object' || data.verificationUnavailable || data.unavailable) {
-      return { subscription: null, verified: false, unavailable: true };
+    if (!data || typeof data !== 'object' || data.verificationUnavailable || data.unavailable || data.verified === false) {
+      return { subscription: null, hasActiveSubscription: false, verified: false, unavailable: true };
     }
     const reconciledSub = reconcileSubscription(
       data.subscription || null,
@@ -631,15 +636,15 @@ export async function fetchAccountEntitlementDetailed(
 
     if (isEntitlementActive(reconciledSub)) {
       saveStoredEntitlement(reconciledSub, 'server', { userId, userEmail });
-      return { subscription: reconciledSub, verified: true };
+      return { subscription: reconciledSub, hasActiveSubscription: true, verified: true };
     }
 
     // Authoritative server response says user is free or expired: clear any stale active cache for this user
     saveStoredEntitlement(reconciledSub, 'server', { userId, userEmail });
-    return { subscription: reconciledSub, verified: true };
+    return { subscription: reconciledSub, hasActiveSubscription: false, verified: true };
   } catch (err) {
     console.warn('[Entitlement] Error querying account status from backend:', err);
-    return { subscription: null, verified: false, unavailable: true };
+    return { subscription: null, hasActiveSubscription: false, verified: false, unavailable: true };
   }
 }
 

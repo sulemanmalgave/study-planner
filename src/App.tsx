@@ -827,7 +827,11 @@ export default function App() {
     options?: { preserveEntitlementCache?: boolean }
   ) => {
     if (!newState) return;
-    saveClientState(newState, options);
+    const preserveCache =
+      options?.preserveEntitlementCache !== undefined
+        ? Boolean(options.preserveEntitlementCache)
+        : entitlementState !== 'verified_free';
+    saveClientState(newState, { preserveEntitlementCache: preserveCache });
 
     const uid = newState?.profile?.userId || authUser?.userId || authUser?.uid;
     const email = newState?.profile?.email || authUser?.email || undefined;
@@ -839,7 +843,7 @@ export default function App() {
           userId: uid,
           userEmail: email,
         },
-        { preserveOnInactive: Boolean(options?.preserveEntitlementCache) }
+        { preserveOnInactive: preserveCache }
       );
     }
   };

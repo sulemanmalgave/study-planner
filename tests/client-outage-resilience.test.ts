@@ -62,6 +62,7 @@ test('Client entitlement cache & outage resilience never downgrade Premium or fl
     transactionId: 'PAYPAL_TX_RESILIENCE',
     purchaseDate: new Date().toISOString(),
     expiryDate: new Date(Date.now() + 180 * 24 * 60 * 60 * 1000).toISOString(),
+    billingCountry: 'US',
   };
 
   saveStoredEntitlement(activeSub, 'server', { userId, userEmail });
@@ -69,7 +70,15 @@ test('Client entitlement cache & outage resilience never downgrade Premium or fl
 
   // preserveOnInactive protects cached Premium when temporary free/empty state is saved during an outage
   saveStoredEntitlement(
-    { subscriptionStatus: 'free', plan: null, paymentGateway: null },
+    {
+      subscriptionStatus: 'free',
+      plan: null,
+      paymentGateway: null,
+      transactionId: null,
+      purchaseDate: null,
+      expiryDate: null,
+      billingCountry: 'US',
+    },
     'server',
     { userId, userEmail },
     { preserveOnInactive: true }

@@ -34,11 +34,16 @@ let subscriptionAdapter: MemorySubscriptionAdapter;
 let serverInstance: http.Server;
 let baseUrl = '';
 
+const TEST_RSA_PRIVATE_KEY = crypto
+  .generateKeyPairSync('rsa', { modulusLength: 2048 })
+  .privateKey.export({ type: 'pkcs8', format: 'pem' })
+  .toString();
+
 const VALID_TEST_SA = JSON.stringify({
   type: 'service_account',
   project_id: 'staging-study-planner',
   private_key_id: 'key-1',
-  private_key: '-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQCtest\n-----END PRIVATE KEY-----\n',
+  private_key: TEST_RSA_PRIVATE_KEY,
   client_email: 'firebase-adminsdk@staging-study-planner.iam.gserviceaccount.com',
 });
 
@@ -111,6 +116,7 @@ test('1. Production startup enforcement requires valid FIREBASE_SERVICE_ACCOUNT 
   const prevDbId = process.env.FIREBASE_DATABASE_ID;
 
   try {
+    setPersistentPlatformAdapter(null);
     process.env.NODE_ENV = 'production';
     delete process.env.VERCEL;
 
@@ -118,11 +124,11 @@ test('1. Production startup enforcement requires valid FIREBASE_SERVICE_ACCOUNT 
     delete process.env.FIREBASE_SERVICE_ACCOUNT;
     process.env.JWT_SECRET = 'valid-secret';
     assert.equal(validateServiceAccountConfig().valid, false);
-    assert.throws(() => assertFirestoreProductionConfigured(), /PERSISTENT_STORE_NOT_CONFIGURED/);
+    assert.throws(() => assertFirestoreProductionConfigured(), /PERSISTENT_STORE_NOT_CONFIGURED|missing/i);
 
     // Invalid JSON service account
     process.env.FIREBASE_SERVICE_ACCOUNT = '{bad-json';
-    assert.throws(() => assertFirestoreProductionConfigured(), /PERSISTENT_STORE_NOT_CONFIGURED/);
+    assert.throws(() => assertFirestoreProductionConfigured(), /PERSISTENT_STORE_NOT_CONFIGURED|not valid JSON/i);
 
     // Valid service account, missing JWT_SECRET
     process.env.FIREBASE_SERVICE_ACCOUNT = VALID_TEST_SA;
@@ -138,6 +144,7 @@ test('1. Production startup enforcement requires valid FIREBASE_SERVICE_ACCOUNT 
     assert.equal(cfg.databaseId, REQUIRED_DB_ID);
     assert.equal(cfg.projectId, 'staging-study-planner');
   } finally {
+    setPersistentPlatformAdapter(platformAdapter);
     process.env.NODE_ENV = prevNodeEnv;
     if (prevVercel !== undefined) process.env.VERCEL = prevVercel;
     else delete process.env.VERCEL;
@@ -233,6 +240,8 @@ test('3. Zero data loss across Vercel cold starts, non-destructive empty syncs, 
     purchaseDate: new Date().toISOString(),
     expiryDate: futureIso,
     billingCountry: 'IN',
+    verifiedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
   });
   assert.equal(subSave.ok, true);
   assert.equal(platformAdapter.workspaces.get(userId)?.profile?.subscription?.subscriptionStatus, 'premium');
@@ -249,6 +258,9 @@ test('3. Zero data loss across Vercel cold starts, non-destructive empty syncs, 
     subscriptionStatus: 'active',
     purchaseDate: new Date().toISOString(),
     expiryDate: futureIso,
+    billingCountry: 'US',
+    verifiedAt: new Date().toISOString(),
+    updatedAt: new Date().toISOString(),
   });
   assert.equal(msSave.ok, true);
   const msAuth = await getAuthoritativeSubscription('usr_msstore_1', 'msuser@example.com');

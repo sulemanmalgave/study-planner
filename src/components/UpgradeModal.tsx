@@ -231,7 +231,12 @@ export default function UpgradeModal({
         credentials: 'include',
         headers,
       })
-        .then(res => res.json())
+        .then(async (res) => {
+          if (!res.ok) return null;
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (!contentType.includes('application/json') && !contentType.includes('+json')) return null;
+          return res.json().catch(() => null);
+        })
         .then(data => {
           if (data && data.hasActiveSubscription && data.subscription && isEntitlementActive(data.subscription)) {
             setServerSubscription(data.subscription);
@@ -242,7 +247,12 @@ export default function UpgradeModal({
             if (onSuccess) {
               onSuccess(data.subscription);
             }
-          } else if (data && !data.verificationUnavailable) {
+          } else if (
+            data &&
+            data.verified === true &&
+            !data.verificationUnavailable &&
+            !data.unavailable
+          ) {
             setServerSubscription(null);
             saveStoredEntitlement(
               data?.subscription || {

@@ -1030,9 +1030,19 @@ export async function verifyPayPalWebhookSignature(
         message: directRes.message || 'PayPal REST API temporarily unavailable during webhook verification.',
       };
     }
-    if (directRes.record) {
+    if (
+      directRes.record ||
+      directRes.code === 'PAYMENT_REFUNDED' ||
+      directRes.code === 'PAYMENT_REVERSED'
+    ) {
       // Confirm PayPal's live status supports the claimed lifecycle event before trusting any update
-      const liveStatus = directRes.record.subscriptionStatus;
+      const liveStatus =
+        directRes.record?.subscriptionStatus ||
+        (directRes.code === 'PAYMENT_REFUNDED'
+          ? 'refunded'
+          : directRes.code === 'PAYMENT_REVERSED'
+            ? 'revoked'
+            : undefined);
       const isValidLifecycle =
         ((incomingType === 'PAYMENT.CAPTURE.COMPLETED' ||
           incomingType === 'PAYMENT.SALE.COMPLETED' ||
@@ -1055,10 +1065,10 @@ export async function verifyPayPalWebhookSignature(
             ...webhookEvent,
             resource: {
               ...resource,
-              custom_id: directRes.record.customUserId || resource?.custom_id,
+              custom_id: directRes.record?.customUserId || resource?.custom_id,
               billing_info: {
                 ...(resource?.billing_info || {}),
-                ...(directRes.record.nextBillingDate
+                ...(directRes.record?.nextBillingDate
                   ? { next_billing_time: directRes.record.nextBillingDate }
                   : {}),
               },

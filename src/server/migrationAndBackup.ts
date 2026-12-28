@@ -559,6 +559,8 @@ export async function runSafeMigration(
               sub.orderId,
               sub.paypalSubscriptionId,
               sub.razorpaySubscriptionId,
+              sub.microsoftStoreTransactionId,
+              sub.microsoftStoreOrderId,
               sub.subscriptionId,
             ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
           )

@@ -241,12 +241,16 @@ function createFirestoreAdapter(): PersistentSubscriptionAdapter {
         | 'captureId'
         | 'paypalSubscriptionId'
         | 'razorpaySubscriptionId'
+        | 'microsoftStoreTransactionId'
+        | 'microsoftStoreOrderId'
         | 'subscriptionId'
       > = [
         'orderId',
         'captureId',
         'paypalSubscriptionId',
         'razorpaySubscriptionId',
+        'microsoftStoreTransactionId',
+        'microsoftStoreOrderId',
         'subscriptionId',
       ];
       for (const field of fields) {
@@ -477,6 +481,8 @@ export function createMemorySubscriptionAdapter(
           (lock.captureId && lock.captureId.toLowerCase() === lower) ||
           (lock.paypalSubscriptionId && lock.paypalSubscriptionId.toLowerCase() === lower) ||
           (lock.razorpaySubscriptionId && lock.razorpaySubscriptionId.toLowerCase() === lower) ||
+          (lock.microsoftStoreTransactionId && lock.microsoftStoreTransactionId.toLowerCase() === lower) ||
+          (lock.microsoftStoreOrderId && lock.microsoftStoreOrderId.toLowerCase() === lower) ||
           (lock.subscriptionId && lock.subscriptionId.toLowerCase() === lower)
         ) {
           return { ...lock };
@@ -561,6 +567,8 @@ export function createMemorySubscriptionAdapter(
             (existing.captureId && existing.captureId.toLowerCase() === lower) ||
             (existing.paypalSubscriptionId && existing.paypalSubscriptionId.toLowerCase() === lower) ||
             (existing.razorpaySubscriptionId && existing.razorpaySubscriptionId.toLowerCase() === lower) ||
+            (existing.microsoftStoreTransactionId && existing.microsoftStoreTransactionId.toLowerCase() === lower) ||
+            (existing.microsoftStoreOrderId && existing.microsoftStoreOrderId.toLowerCase() === lower) ||
             (existing.subscriptionId && existing.subscriptionId.toLowerCase() === lower);
           if (matches && existing.userId && existing.userId !== record.userId) {
             return { committed: false, conflictOwnerUserId: existing.userId };
@@ -637,6 +645,9 @@ export function isCanonicalRecordEntitled(
     record.captureId ||
     record.orderId ||
     record.paypalSubscriptionId ||
+    record.razorpaySubscriptionId ||
+    record.microsoftStoreTransactionId ||
+    record.microsoftStoreOrderId ||
     record.subscriptionId ||
     ''
   ).trim();
@@ -959,6 +970,8 @@ export async function saveVerifiedEntitlement(
           incomingRecord.orderId,
           incomingRecord.paypalSubscriptionId,
           incomingRecord.razorpaySubscriptionId,
+          incomingRecord.microsoftStoreTransactionId,
+          incomingRecord.microsoftStoreOrderId,
           incomingRecord.subscriptionId,
         ].filter((v): v is string => typeof v === 'string' && v.trim().length > 0)
       )

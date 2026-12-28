@@ -589,28 +589,44 @@ export async function searchRazorpayPaymentByEmail(
 
   try {
     const authHeader = buildAuthHeader(creds);
-    const res = await fetchImpl('https://api.razorpay.com/v1/payments?count=100', {
-      headers: { Authorization: authHeader },
-    });
+    const emailMatches: any[] = [];
+    const pageSize = 100;
+    const maxPages = 5;
 
-    if (!res.ok) {
-      return {
-        ok: false,
-        code: 'RAZORPAY_UNAVAILABLE',
-        apiUnavailable: true,
-        message: `Razorpay payment search temporarily unavailable (HTTP ${res.status}).`,
-      };
-    }
+    for (let page = 0; page < maxPages; page++) {
+      const skip = page * pageSize;
+      const res = await fetchImpl(`https://api.razorpay.com/v1/payments?count=${pageSize}&skip=${skip}`, {
+        headers: { Authorization: authHeader },
+      });
 
-    const payload = (await res.json()) as any;
-    const items: any[] = Array.isArray(payload?.items) ? payload.items : [];
-    const emailMatches = items
-      .filter((p) => {
+      if (!res.ok) {
+        if (page === 0) {
+          return {
+            ok: false,
+            code: 'RAZORPAY_UNAVAILABLE',
+            apiUnavailable: true,
+            message: `Razorpay payment search temporarily unavailable (HTTP ${res.status}).`,
+          };
+        }
+        // Preserve matches collected from earlier pages if a deeper page fails transiently
+        break;
+      }
+
+      const payload = (await res.json()) as any;
+      const items: any[] = Array.isArray(payload?.items) ? payload.items : [];
+      for (const p of items) {
         const pEmail = typeof p?.email === 'string' ? p.email.trim().toLowerCase() : '';
         const noteEmail = typeof p?.notes?.userEmail === 'string' ? p.notes.userEmail.trim().toLowerCase() : '';
-        return pEmail === cleanEmail || noteEmail === cleanEmail;
-      })
-      .sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
+        if (pEmail === cleanEmail || noteEmail === cleanEmail) {
+          emailMatches.push(p);
+        }
+      }
+      if (items.length < pageSize) {
+        break;
+      }
+    }
+
+    emailMatches.sort((a, b) => Number(b.created_at || 0) - Number(a.created_at || 0));
 
     if (emailMatches.length === 0) {
       return { ok: false, code: 'PAYMENT_NOT_FOUND', message: 'No Razorpay payments found for this email.' };
