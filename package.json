@@ -9,7 +9,9 @@
     "start": "node dist/server.cjs",
     "clean": "rm -rf dist",
     "lint": "tsc --noEmit",
-    "test:staging": "tsx --test tests/staging-zero-data-loss.test.ts tests/client-outage-resilience.test.ts"
+    "test:staging": "tsx --test tests/staging-zero-data-loss.test.ts tests/client-outage-resilience.test.ts",
+    "test:reliability": "tsx --test tests/reliability-full-matrix.test.ts",
+    "test:all": "tsx --test tests/staging-zero-data-loss.test.ts tests/client-outage-resilience.test.ts tests/reliability-full-matrix.test.ts"
   },
   "dependencies": {
     "@google/genai": "^2.4.0",

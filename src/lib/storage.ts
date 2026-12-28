@@ -225,7 +225,7 @@ export function saveClientState(
   if (clean.profile?.subscription && isRealUserId(resolvedUid)) {
     try {
       const preserveOnInactive = Boolean(
-        options?.preserveEntitlementCache || clean.profile.subscription.source === 'cache'
+        options?.preserveEntitlementCache || (clean.profile.subscription as any).source === 'cache'
       );
       saveStoredEntitlement(
         clean.profile.subscription,
@@ -446,7 +446,7 @@ export async function syncStateWithServer(state: DatabaseSchema): Promise<Databa
     if (res.ok) {
       const serverState = (await res.json()) as DatabaseSchema;
       const merged = mergeDatabaseStates(state, serverState);
-      saveClientState(merged);
+      saveClientState(merged, { preserveEntitlementCache: true });
       return merged;
     }
   } catch (err) {
@@ -454,6 +454,6 @@ export async function syncStateWithServer(state: DatabaseSchema): Promise<Databa
   }
 
   // Return saved client state if server is temporarily unreachable
-  saveClientState(state);
+  saveClientState(state, { preserveEntitlementCache: true });
   return state;
 }

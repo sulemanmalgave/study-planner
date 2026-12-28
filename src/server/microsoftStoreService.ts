@@ -158,12 +158,12 @@ export async function verifyMicrosoftStorePurchase(
 
     const data = (await queryRes.json()) as any;
     const items: any[] = Array.isArray(data?.items) ? data.items : [];
-    const match =
-      items.find(
-        (i) =>
-          String(i?.transactionId || '').toLowerCase() === cleanId.toLowerCase() ||
-          String(i?.id || '').toLowerCase() === cleanId.toLowerCase()
-      ) || items[0];
+    const match = items.find(
+      (i) =>
+        String(i?.transactionId || '').toLowerCase() === cleanId.toLowerCase() ||
+        String(i?.id || '').toLowerCase() === cleanId.toLowerCase() ||
+        String(i?.recurrenceId || '').toLowerCase() === cleanId.toLowerCase()
+    );
 
     if (!match) {
       return {

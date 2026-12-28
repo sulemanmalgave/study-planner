@@ -1073,8 +1073,12 @@ function isSubscriptionActive(sub: any): boolean {
   const hasPaymentRef = Boolean(
     (typeof sub.transactionId === 'string' && sub.transactionId.trim().length >= 3) ||
     (typeof sub.paymentId === 'string' && sub.paymentId.trim().length >= 3) ||
+    (typeof sub.captureId === 'string' && sub.captureId.trim().length >= 3) ||
     (typeof sub.subscriptionId === 'string' && sub.subscriptionId.trim().length >= 3) ||
     (typeof sub.paypalSubscriptionId === 'string' && sub.paypalSubscriptionId.trim().length >= 3) ||
+    (typeof sub.razorpaySubscriptionId === 'string' && sub.razorpaySubscriptionId.trim().length >= 3) ||
+    (typeof sub.microsoftStoreTransactionId === 'string' && sub.microsoftStoreTransactionId.trim().length >= 3) ||
+    (typeof sub.microsoftStoreOrderId === 'string' && sub.microsoftStoreOrderId.trim().length >= 3) ||
     (typeof sub.orderId === 'string' && sub.orderId.trim().length >= 3)
   );
   if (!hasPaymentRef) return false;
@@ -2612,6 +2616,9 @@ const writeDB = (
               profile: {
                 ...(current?.profile || {}),
                 ...(snapshot.profile || {}),
+                name: snapshot.profile?.name || current?.profile?.name || 'Student',
+                email: snapshot.profile?.email ?? current?.profile?.email ?? '',
+                initials: snapshot.profile?.initials || current?.profile?.initials || 'ST',
                 userId: uid,
                 subscription: preservedSub,
               },
@@ -3243,8 +3250,19 @@ const authenticateRequestAsync = async (req: express.Request): Promise<Effective
               updatedAt: new Date().toISOString(),
             };
             if (platform.isConfigured) {
-              await platform.saveUser(newFbUser);
-              fbUser = newFbUser;
+              try {
+                await platform.saveUser(newFbUser);
+                fbUser = newFbUser;
+              } catch {
+                return {
+                  userId: '',
+                  authenticated: false,
+                  dbUnavailable: true,
+                  failureReason: 'Persistent user database temporarily unavailable',
+                  failureCode: 'DATABASE_UNAVAILABLE',
+                  tokenType: 'jwt',
+                };
+              }
             } else {
               fbUser = upsertUser(newFbUser);
             }
@@ -3710,10 +3728,15 @@ app.get('/api/health', async (_req, res) => {
           )
         ),
       ]);
-      paypalOAuthReady = Boolean(oauthProbe.ok);
-      paypalOAuthError = oauthProbe.ok
-        ? null
-        : oauthProbe.errorDescription || oauthProbe.message || 'PayPal OAuth verification failed';
+      if (oauthProbe.ok) {
+        paypalOAuthReady = true;
+        paypalOAuthError = null;
+      } else {
+        const errProbe = oauthProbe as { errorDescription?: string; message?: string };
+        paypalOAuthReady = false;
+        paypalOAuthError =
+          errProbe.errorDescription || errProbe.message || 'PayPal OAuth verification failed';
+      }
     } catch (ppProbeErr: any) {
       paypalOAuthReady = false;
       paypalOAuthError = ppProbeErr?.message || 'PayPal OAuth probe failed';
@@ -3879,9 +3902,12 @@ app.put('/api/state', async (req, res) => {
             subscriptionDoc && isCanonicalRecordEntitled(subscriptionDoc as CanonicalSubscriptionRecord)
               ? toClientSubscription(subscriptionDoc as CanonicalSubscriptionRecord)
               : current.profile?.subscription;
-          const nextProfile = {
+          const nextProfile: UserProfile = {
             ...current.profile,
             ...safeProfileUpdates,
+            name: safeProfileUpdates.name || current.profile?.name || 'Student',
+            email: safeProfileUpdates.email ?? current.profile?.email ?? '',
+            initials: safeProfileUpdates.initials || current.profile?.initials || 'ST',
             userId,
             subscription: authSub,
           };
@@ -3939,7 +3965,7 @@ app.put('/api/state', async (req, res) => {
       const platform = getActivePlatformAdapter();
       if (platform.isConfigured && isRealAccountUserId(effectiveUserId)) {
         await flushPendingWorkspaceWrite(effectiveUserId);
-        const txResult = await platform.mutateWorkspaceAtomically(effectiveUserId, (current, subscriptionDoc) => {
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(effectiveUserId, (current, subscriptionDoc) => {
           const existingCourse = (current.courses || []).find(
             (c) => c.name.trim().toLowerCase() === normalizedNew
           );
@@ -4026,7 +4052,7 @@ app.put('/api/state', async (req, res) => {
       const platform = getActivePlatformAdapter();
       if (platform.isConfigured && isRealAccountUserId(effectiveUserId)) {
         await flushPendingWorkspaceWrite(effectiveUserId);
-        const txResult = await platform.mutateWorkspaceAtomically(effectiveUserId, (current) => {
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(effectiveUserId, (current) => {
           const courses = [...(current.courses || [])];
           const index = courses.findIndex((c) => c.id === req.params.id);
           if (index === -1) {
@@ -4143,11 +4169,46 @@ app.put('/api/state', async (req, res) => {
   // By default, let's track the schedule items, and support two custom schedules (e.g., Schedule A, Schedule B).
   // If they want to add a third timetable schedule, we block them.
   // Let's implement dynamic schedules.
-  app.post('/api/timetable', (req, res) => {
+  app.post('/api/timetable', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
-      
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(userId, (current, subscriptionDoc) => {
+          const list = [...(current.timetable || [])];
+          const isPro =
+            checkUserHasActiveSubscription(req, current) ||
+            Boolean(subscriptionDoc && isCanonicalRecordEntitled(subscriptionDoc as CanonicalSubscriptionRecord));
+          if (!isPro && list.length >= FREE_PLAN_LIMITS.timetables) {
+            return {
+              state: current,
+              result: {
+                status: 403,
+                body: {
+                  error: 'LIMIT_REACHED',
+                  message: 'You have reached the free plan limit of 10 Timetables / Schedule Entries. Upgrade to Premium for unlimited access.',
+                },
+              },
+              skipWrite: true,
+            };
+          }
+          const newPeriod = {
+            id: 't_' + crypto.randomUUID().slice(0, 8),
+            day: req.body.day || 'Monday',
+            subject: req.body.subject || 'Untitled Class',
+            startTime: req.body.startTime || '09:00',
+            endTime: req.body.endTime || '10:00',
+            courseId: req.body.courseId || 'c1',
+          };
+          const nextState = { ...current, timetable: [...list, newPeriod], updatedAt: new Date().toISOString() };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: { status: 200, body: newPeriod } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
+
+      const db = readDB(userId, userEmail, req);
       const totalPeriods = db.timetable.length;
       const isPro = checkUserHasActiveSubscription(req, db);
       if (!isPro && totalPeriods >= FREE_PLAN_LIMITS.timetables) {
@@ -4168,41 +4229,111 @@ app.put('/api/state', async (req, res) => {
       writeDB(db, userId, userEmail);
       res.json(newPeriod);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to create timetable period' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to create timetable period' });
     }
   });
 
-  app.put('/api/timetable/:id', (req, res) => {
+  app.put('/api/timetable/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(userId, (current) => {
+          const timetable = [...(current.timetable || [])];
+          const index = timetable.findIndex((t) => t.id === req.params.id);
+          if (index === -1) {
+            return { state: current, result: { status: 404, body: { error: 'Schedule entry not found' } }, skipWrite: true };
+          }
+          timetable[index] = { ...timetable[index], ...req.body, id: req.params.id };
+          const nextState = { ...current, timetable, updatedAt: new Date().toISOString() };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: { status: 200, body: timetable[index] } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
+
+      const db = readDB(userId, userEmail, req);
       const index = db.timetable.findIndex((t) => t.id === req.params.id);
       if (index === -1) return res.status(404).json({ error: 'Schedule entry not found' });
       db.timetable[index] = { ...db.timetable[index], ...req.body };
       writeDB(db, userId, userEmail);
       res.json(db.timetable[index]);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to update schedule entry' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to update schedule entry' });
     }
   });
 
-  app.delete('/api/timetable/:id', (req, res) => {
+  app.delete('/api/timetable/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        await platform.mutateWorkspaceAtomically(userId, (current) => {
+          const nextState = {
+            ...current,
+            timetable: (current.timetable || []).filter((t) => t.id !== req.params.id),
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: true };
+        });
+        return res.json({ success: true });
+      }
+
+      const db = readDB(userId, userEmail, req);
       db.timetable = db.timetable.filter((t) => t.id !== req.params.id);
       writeDB(db, userId, userEmail);
       res.json({ success: true });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to delete schedule entry' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to delete schedule entry' });
     }
   });
 
   // 5. Assignments CRUD with limit check
-  app.post('/api/assignments', (req, res) => {
+  app.post('/api/assignments', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(userId, (current, subscriptionDoc) => {
+          const assignments = [...(current.assignments || [])];
+          const activeTasks = assignments.filter((a) => a.status === 'pending').length;
+          const isPro =
+            checkUserHasActiveSubscription(req, current) ||
+            Boolean(subscriptionDoc && isCanonicalRecordEntitled(subscriptionDoc as CanonicalSubscriptionRecord));
+          if (!isPro && (assignments.length >= FREE_PLAN_LIMITS.assignments || activeTasks >= FREE_PLAN_LIMITS.tasks)) {
+            return {
+              state: current,
+              result: {
+                status: 403,
+                body: {
+                  error: 'LIMIT_REACHED',
+                  message: 'You have reached the free plan limit of 10 assignments / 20 active tasks. Upgrade to Premium for unlimited access.',
+                },
+              },
+              skipWrite: true,
+            };
+          }
+          const newAssignment = {
+            id: 'a_' + crypto.randomUUID().slice(0, 8),
+            title: req.body.title || 'Untitled Assignment',
+            courseId: req.body.courseId || current.courses[0]?.id || '',
+            dueDate: req.body.dueDate || new Date().toISOString().split('T')[0],
+            status: req.body.status || 'pending',
+            priority: req.body.priority || 'medium',
+            description: req.body.description || '',
+          };
+          const nextState = { ...current, assignments: [...assignments, newAssignment], updatedAt: new Date().toISOString() };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: { status: 200, body: newAssignment } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
+
+      const db = readDB(userId, userEmail, req);
       const activeTasks = db.assignments.filter((a) => a.status === 'pending').length;
       const isPro = checkUserHasActiveSubscription(req, db);
       if (
@@ -4227,41 +4358,109 @@ app.put('/api/state', async (req, res) => {
       writeDB(db, userId, userEmail);
       res.json(newAssignment);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to create assignment' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to create assignment' });
     }
   });
 
-  app.put('/api/assignments/:id', (req, res) => {
+  app.put('/api/assignments/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(userId, (current) => {
+          const assignments = [...(current.assignments || [])];
+          const index = assignments.findIndex((a) => a.id === req.params.id);
+          if (index === -1) {
+            return { state: current, result: { status: 404, body: { error: 'Assignment not found' } }, skipWrite: true };
+          }
+          assignments[index] = { ...assignments[index], ...req.body, id: req.params.id };
+          const nextState = { ...current, assignments, updatedAt: new Date().toISOString() };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: { status: 200, body: assignments[index] } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
+
+      const db = readDB(userId, userEmail, req);
       const index = db.assignments.findIndex((a) => a.id === req.params.id);
       if (index === -1) return res.status(404).json({ error: 'Assignment not found' });
       db.assignments[index] = { ...db.assignments[index], ...req.body };
       writeDB(db, userId, userEmail);
       res.json(db.assignments[index]);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to update assignment' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to update assignment' });
     }
   });
 
-  app.delete('/api/assignments/:id', (req, res) => {
+  app.delete('/api/assignments/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        await platform.mutateWorkspaceAtomically(userId, (current) => {
+          const nextState = {
+            ...current,
+            assignments: (current.assignments || []).filter((a) => a.id !== req.params.id),
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: true };
+        });
+        return res.json({ success: true });
+      }
+
+      const db = readDB(userId, userEmail, req);
       db.assignments = db.assignments.filter((a) => a.id !== req.params.id);
       writeDB(db, userId, userEmail);
       res.json({ success: true });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to delete assignment' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to delete assignment' });
     }
   });
 
   // 6. Exams CRUD with limit check
-  app.post('/api/exams', (req, res) => {
+  app.post('/api/exams', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(userId, (current, subscriptionDoc) => {
+          const exams = [...(current.exams || [])];
+          const isPro =
+            checkUserHasActiveSubscription(req, current) ||
+            Boolean(subscriptionDoc && isCanonicalRecordEntitled(subscriptionDoc as CanonicalSubscriptionRecord));
+          if (!isPro && exams.length >= FREE_PLAN_LIMITS.exams) {
+            return {
+              state: current,
+              result: {
+                status: 403,
+                body: {
+                  error: 'LIMIT_REACHED',
+                  message: 'You have reached the free plan limit of 5 exams. Upgrade to Premium for unlimited access.',
+                },
+              },
+              skipWrite: true,
+            };
+          }
+          const newExam = {
+            id: 'e_' + crypto.randomUUID().slice(0, 8),
+            name: req.body.name || 'Untitled Exam',
+            courseId: req.body.courseId || current.courses[0]?.id || '',
+            date: req.body.date || new Date().toISOString().split('T')[0],
+            status: req.body.status || 'upcoming',
+            description: req.body.description || '',
+          };
+          const nextState = { ...current, exams: [...exams, newExam], updatedAt: new Date().toISOString() };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: { status: 200, body: newExam } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
+
+      const db = readDB(userId, userEmail, req);
       const isPro = checkUserHasActiveSubscription(req, db);
       if (!isPro && db.exams.length >= FREE_PLAN_LIMITS.exams) {
         return res.status(403).json({
@@ -4281,41 +4480,108 @@ app.put('/api/state', async (req, res) => {
       writeDB(db, userId, userEmail);
       res.json(newExam);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to create exam' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to create exam' });
     }
   });
 
-  app.put('/api/exams/:id', (req, res) => {
+  app.put('/api/exams/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(userId, (current) => {
+          const exams = [...(current.exams || [])];
+          const index = exams.findIndex((e) => e.id === req.params.id);
+          if (index === -1) {
+            return { state: current, result: { status: 404, body: { error: 'Exam not found' } }, skipWrite: true };
+          }
+          exams[index] = { ...exams[index], ...req.body, id: req.params.id };
+          const nextState = { ...current, exams, updatedAt: new Date().toISOString() };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: { status: 200, body: exams[index] } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
+
+      const db = readDB(userId, userEmail, req);
       const index = db.exams.findIndex((e) => e.id === req.params.id);
       if (index === -1) return res.status(404).json({ error: 'Exam not found' });
       db.exams[index] = { ...db.exams[index], ...req.body };
       writeDB(db, userId, userEmail);
       res.json(db.exams[index]);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to update exam' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to update exam' });
     }
   });
 
-  app.delete('/api/exams/:id', (req, res) => {
+  app.delete('/api/exams/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        await platform.mutateWorkspaceAtomically(userId, (current) => {
+          const nextState = {
+            ...current,
+            exams: (current.exams || []).filter((e) => e.id !== req.params.id),
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: true };
+        });
+        return res.json({ success: true });
+      }
+
+      const db = readDB(userId, userEmail, req);
       db.exams = db.exams.filter((e) => e.id !== req.params.id);
       writeDB(db, userId, userEmail);
       res.json({ success: true });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to delete exam' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to delete exam' });
     }
   });
 
   // 7. Notes CRUD with limit check
-  app.post('/api/notes', (req, res) => {
+  app.post('/api/notes', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(userId, (current, subscriptionDoc) => {
+          const notes = [...(current.notes || [])];
+          const isPro =
+            checkUserHasActiveSubscription(req, current) ||
+            Boolean(subscriptionDoc && isCanonicalRecordEntitled(subscriptionDoc as CanonicalSubscriptionRecord));
+          if (!isPro && notes.length >= FREE_PLAN_LIMITS.notes) {
+            return {
+              state: current,
+              result: {
+                status: 403,
+                body: {
+                  error: 'LIMIT_REACHED',
+                  message: 'You have reached the free plan limit of 10 notes. Upgrade to Premium for unlimited access.',
+                },
+              },
+              skipWrite: true,
+            };
+          }
+          const newNote = {
+            id: 'n_' + crypto.randomUUID().slice(0, 8),
+            title: req.body.title || 'Untitled Note',
+            content: req.body.content || '',
+            courseId: req.body.courseId || '',
+            updatedAt: new Date().toISOString(),
+          };
+          const nextState = { ...current, notes: [...notes, newNote], updatedAt: new Date().toISOString() };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: { status: 200, body: newNote } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
+
+      const db = readDB(userId, userEmail, req);
       const isPro = checkUserHasActiveSubscription(req, db);
       if (!isPro && db.notes.length >= FREE_PLAN_LIMITS.notes) {
         return res.status(403).json({
@@ -4334,14 +4600,37 @@ app.put('/api/state', async (req, res) => {
       writeDB(db, userId, userEmail);
       res.json(newNote);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to create note' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to create note' });
     }
   });
 
-  app.put('/api/notes/:id', (req, res) => {
+  app.put('/api/notes/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(userId, (current) => {
+          const notes = [...(current.notes || [])];
+          const index = notes.findIndex((n) => n.id === req.params.id);
+          if (index === -1) {
+            return { state: current, result: { status: 404, body: { error: 'Note not found' } }, skipWrite: true };
+          }
+          notes[index] = {
+            ...notes[index],
+            title: req.body.title || notes[index].title,
+            content: req.body.content !== undefined ? req.body.content : notes[index].content,
+            courseId: req.body.courseId !== undefined ? req.body.courseId : notes[index].courseId,
+            updatedAt: new Date().toISOString(),
+          };
+          const nextState = { ...current, notes, updatedAt: new Date().toISOString() };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: { status: 200, body: notes[index] } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
+
+      const db = readDB(userId, userEmail, req);
       const index = db.notes.findIndex((n) => n.id === req.params.id);
       if (index === -1) return res.status(404).json({ error: 'Note not found' });
       db.notes[index] = {
@@ -4354,27 +4643,41 @@ app.put('/api/state', async (req, res) => {
       writeDB(db, userId, userEmail);
       res.json(db.notes[index]);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to update note' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to update note' });
     }
   });
 
-  app.delete('/api/notes/:id', (req, res) => {
+  app.delete('/api/notes/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        await platform.mutateWorkspaceAtomically(userId, (current) => {
+          const nextState = {
+            ...current,
+            notes: (current.notes || []).filter((n) => n.id !== req.params.id),
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: true };
+        });
+        return res.json({ success: true });
+      }
+
+      const db = readDB(userId, userEmail, req);
       db.notes = db.notes.filter((n) => n.id !== req.params.id);
       writeDB(db, userId, userEmail);
       res.json({ success: true });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to delete note' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to delete note' });
     }
   });
 
   // 8. Study Sessions (Unlimited)
-  app.post('/api/sessions', (req, res) => {
+  app.post('/api/sessions', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
       const newSession = {
         id: 's_' + crypto.randomUUID().slice(0, 8),
         durationMinutes: parseInt(req.body.durationMinutes) || Math.max(1, Math.round((req.body.actualFocusedDurationSeconds || 1500) / 60)),
@@ -4391,11 +4694,27 @@ app.put('/api/state', async (req, res) => {
         completed: req.body.completed !== undefined ? req.body.completed : true,
         createdAt: req.body.createdAt || new Date().toISOString(),
       };
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        await platform.mutateWorkspaceAtomically(userId, (current) => {
+          const nextState = {
+            ...current,
+            studySessions: [...(current.studySessions || []), newSession],
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: newSession };
+        });
+        return res.json(newSession);
+      }
+
+      const db = readDB(userId, userEmail, req);
       db.studySessions.push(newSession);
       writeDB(db, userId, userEmail);
       res.json(newSession);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to save study session' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to save study session' });
     }
   });
 
@@ -4481,10 +4800,24 @@ app.put('/api/state', async (req, res) => {
         updatedAt: new Date().toISOString(),
       };
       db.audioLectures.push(newLecture);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        await platform.mutateWorkspaceAtomically(userId, (current) => {
+          const nextState = {
+            ...current,
+            audioLectures: [...(current.audioLectures || []), newLecture],
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: newLecture };
+        });
+        return res.json(newLecture);
+      }
       writeDB(db, userId, userEmail);
       res.json(newLecture);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to create audio lecture' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to create audio lecture' });
     }
   });
 
@@ -4520,10 +4853,33 @@ app.put('/api/state', async (req, res) => {
     }
   });
 
-  app.put('/api/audio-lectures/:id', (req, res) => {
+  app.put('/api/audio-lectures/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const targetDb = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(userId, (current) => {
+          const lectures = [...(current.audioLectures || [])];
+          const index = lectures.findIndex((al) => al.id === req.params.id);
+          if (index === -1) {
+            return { state: current, result: { status: 404, body: { error: 'Audio lecture not found' } }, skipWrite: true };
+          }
+          lectures[index] = {
+            ...lectures[index],
+            ...req.body,
+            id: req.params.id,
+            userId,
+            updatedAt: new Date().toISOString(),
+          };
+          const nextState = { ...current, audioLectures: lectures, updatedAt: new Date().toISOString() };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: { status: 200, body: lectures[index] } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
+
+      const targetDb = readDB(userId, userEmail, req);
       if (!targetDb.audioLectures) targetDb.audioLectures = [];
       const index = targetDb.audioLectures.findIndex((al) => al.id === req.params.id);
 
@@ -4541,14 +4897,36 @@ app.put('/api/state', async (req, res) => {
       writeDB(targetDb, userId, userEmail);
       res.json(targetDb.audioLectures[index]);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to update audio lecture' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to update audio lecture' });
     }
   });
 
   app.delete('/api/audio-lectures/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const removed = await platform.mutateWorkspaceAtomically(userId, (current) => {
+          const target = (current.audioLectures || []).find((al) => al.id === req.params.id);
+          if (!target) {
+            return { state: current, result: null, skipWrite: true };
+          }
+          const nextState = {
+            ...current,
+            audioLectures: (current.audioLectures || []).filter((al) => al.id !== req.params.id),
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: target };
+        });
+        if (removed) {
+          await deletePersistentFile(removed.storageKey, removed.storageUrl);
+        }
+        return res.json({ success: true });
+      }
+
+      const db = readDB(userId, userEmail, req);
       if (db.audioLectures) {
         const target = db.audioLectures.find((al) => al.id === req.params.id);
         if (target) {
@@ -4559,7 +4937,7 @@ app.put('/api/state', async (req, res) => {
       }
       res.json({ success: true });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to delete audio lecture' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to delete audio lecture' });
     }
   });
 
@@ -5756,10 +6134,24 @@ Structure in clean Markdown:
       };
 
       db.studyMaterials.push(newMaterial);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        await platform.mutateWorkspaceAtomically(userId, (current) => {
+          const nextState = {
+            ...current,
+            studyMaterials: [...(current.studyMaterials || []), newMaterial],
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: newMaterial };
+        });
+        return res.json(newMaterial);
+      }
       writeDB(db, userId, userEmail);
       res.json(newMaterial);
     } catch (error: any) {
-      res.status(500).json({ error: 'Failed to create study material', message: error.message });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: error.message || 'Failed to create study material' });
     }
   });
 
@@ -5938,10 +6330,37 @@ Structure in clean Markdown:
   });
 
   // 7. Update metadata (Name, Subject, Topic)
-  app.put('/api/study-materials/:id', (req, res) => {
+  app.put('/api/study-materials/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const txResult = await platform.mutateWorkspaceAtomically<{ status: number; body: any }>(userId, (current) => {
+          const studyMaterials = [...(current.studyMaterials || [])];
+          const index = studyMaterials.findIndex((m) => m.id === req.params.id);
+          if (index === -1) {
+            return { state: current, result: { status: 404, body: { error: 'Study material not found' } }, skipWrite: true };
+          }
+          const existing = studyMaterials[index];
+          const updatedName = req.body.name !== undefined ? req.body.name.trim() : existing.name;
+          studyMaterials[index] = {
+            ...existing,
+            name: updatedName,
+            documentTitle: updatedName,
+            subjectId: req.body.subjectId !== undefined ? req.body.subjectId : existing.subjectId,
+            subjectName: req.body.subjectName !== undefined ? req.body.subjectName : existing.subjectName,
+            topic: req.body.topic !== undefined ? req.body.topic.trim() : existing.topic,
+            updatedAt: new Date().toISOString(),
+          };
+          const nextState = { ...current, studyMaterials, updatedAt: new Date().toISOString() };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: { status: 200, body: studyMaterials[index] } };
+        });
+        return res.status(txResult.status).json(txResult.body);
+      }
+
+      const db = readDB(userId, userEmail, req);
       if (!db.studyMaterials) db.studyMaterials = [];
       let index = db.studyMaterials.findIndex((m) => m.id === req.params.id);
 
@@ -5965,7 +6384,7 @@ Structure in clean Markdown:
       writeDB(db, userId, userEmail);
       res.json(db.studyMaterials[index]);
     } catch (error) {
-      res.status(500).json({ error: 'Failed to update study material' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to update study material' });
     }
   });
 
@@ -5973,7 +6392,32 @@ Structure in clean Markdown:
   app.delete('/api/study-materials/:id', async (req, res) => {
     try {
       const { userId, userEmail } = getEffectiveUser(req);
-      const db = readDB(userId, userEmail);
+      const platform = getActivePlatformAdapter();
+      if (platform.isConfigured && isRealAccountUserId(userId)) {
+        await flushPendingWorkspaceWrite(userId);
+        const material = await platform.mutateWorkspaceAtomically(userId, (current) => {
+          const target = (current.studyMaterials || []).find((m) => m.id === req.params.id);
+          if (!target) {
+            return { state: current, result: null, skipWrite: true };
+          }
+          const nextState = {
+            ...current,
+            studyMaterials: (current.studyMaterials || []).filter((m) => m.id !== req.params.id),
+            updatedAt: new Date().toISOString(),
+          };
+          inMemoryDbMap.set(`user_${userId}`, nextState);
+          return { state: nextState, result: target };
+        });
+        if (material) {
+          await deletePersistentFile(
+            material.storageKey,
+            material.storageUrl || (material.storagePath && material.storagePath.startsWith('http') ? material.storagePath : null)
+          );
+        }
+        return res.json({ success: true });
+      }
+
+      const db = readDB(userId, userEmail, req);
       if (!db.studyMaterials) db.studyMaterials = [];
       const material = db.studyMaterials.find((m) => m.id === req.params.id);
 
@@ -5988,7 +6432,7 @@ Structure in clean Markdown:
 
       res.json({ success: true });
     } catch (error) {
-      res.status(500).json({ error: 'Failed to delete study material' });
+      res.status(503).json({ error: 'DATABASE_UNAVAILABLE', unavailable: true, message: 'Failed to delete study material' });
     }
   });
 
@@ -7055,7 +7499,14 @@ Format cleanly in Markdown with bullet points:
       setAuthSessionCookie(req, res, signedJwt);
       res.setHeader('x-session-token', signedJwt);
 
-      console.log('[Google Auth] Premium status retrieved:', authSub.hasActiveSubscription ? `Active (${authSub.subscription.plan})` : 'Free Tier');
+      console.log(
+        '[Google Auth] Premium status retrieved:',
+        authSub.unavailable
+          ? 'Verification Unavailable (temporary database outage)'
+          : authSub.hasActiveSubscription
+          ? `Active (${authSub.subscription.plan})`
+          : 'Free Tier'
+      );
 
       return res.json({
         success: true,
@@ -8135,6 +8586,15 @@ Format cleanly in Markdown with bullet points:
       // DUPLICATE PURCHASE PROTECTION (Server-Side Enforcement against Persistent Store & Ledger)
       // An existing active Premium subscriber must NEVER be charged again or given a duplicate order!
       const authExisting = await resolveAuthoritativeSubscriptionAsync(userId, userEmail, 'US');
+      if (authExisting.unavailable) {
+        return res.status(503).json({
+          success: false,
+          code: 'DATABASE_UNAVAILABLE',
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Subscription verification database is temporarily unavailable. Please try again shortly so you are never charged twice.',
+        });
+      }
 
       if (authExisting.hasActiveSubscription && isSubscriptionActive(authExisting.subscription)) {
         const subData: any = authExisting.subscription;
@@ -8388,6 +8848,15 @@ Format cleanly in Markdown with bullet points:
       }
 
       const authExisting = await resolveAuthoritativeSubscriptionAsync(userId, userEmail, 'US');
+      if (authExisting.unavailable) {
+        return res.status(503).json({
+          success: false,
+          code: 'DATABASE_UNAVAILABLE',
+          error: 'DATABASE_UNAVAILABLE',
+          unavailable: true,
+          message: 'Subscription verification database is temporarily unavailable. Please try again shortly so you are never charged twice.',
+        });
+      }
       if (authExisting.hasActiveSubscription && isSubscriptionActive(authExisting.subscription)) {
         return res.status(400).json({
           success: false,
@@ -8645,6 +9114,14 @@ Format cleanly in Markdown with bullet points:
       // Idempotent duplicate check: return confirmed subscription if this same authenticated user already activated this payment
       if (verifiedPayments.has(transactionIdentifier)) {
         const existingAuth = await resolveAuthoritativeSubscriptionAsync(reqUser.userId, reqUser.userEmail, 'US');
+        if (existingAuth.unavailable) {
+          return res.status(503).json({
+            error: 'DATABASE_UNAVAILABLE',
+            unavailable: true,
+            verificationUnavailable: true,
+            message: 'Subscription verification database is temporarily unavailable. Your existing entitlement is preserved — please retry shortly.',
+          });
+        }
         const existingTx = String(existingAuth.record?.transactionId || existingAuth.subscription?.transactionId || '').trim();
         const existingOrder = String(existingAuth.record?.orderId || existingAuth.subscription?.orderId || '').trim();
         if (
@@ -8904,12 +9381,6 @@ Format cleanly in Markdown with bullet points:
         }
       }
 
-      // Record transaction to prevent replay
-      verifiedPayments.add(finalTransactionId);
-      if (finalTransactionId !== transactionIdentifier) {
-        verifiedPayments.add(transactionIdentifier);
-      }
-
       // Account-level identity verification (authenticated reqUser already required above)
       const effectiveUserId = reqUser.userId;
       const effectiveUserEmail = reqUser.userEmail || originalOrder.userEmail;
@@ -8975,6 +9446,12 @@ Format cleanly in Markdown with bullet points:
           error: persistResult.code || 'PERSISTENCE_FAILED',
           message: persistResult.message || 'Unable to persist verified subscription.',
         });
+      }
+
+      // Record transaction to prevent replay ONLY after ownership validation and durable persistence succeed
+      verifiedPayments.add(finalTransactionId);
+      if (finalTransactionId !== transactionIdentifier) {
+        verifiedPayments.add(transactionIdentifier);
       }
 
       const clientSubscription = persistResult.subscription || toClientSubscription(canonicalRecord);
@@ -9067,7 +9544,7 @@ Format cleanly in Markdown with bullet points:
 
       const authSub = await resolveAuthoritativeSubscriptionAsync(userId, userEmail, 'US');
       if (authSub.unavailable) {
-        return res.json({
+        return res.status(503).json({
           verified: false,
           verificationUnavailable: true,
           unavailable: true,
@@ -9777,6 +10254,14 @@ Format cleanly in Markdown with bullet points:
         }
 
         const ownedAuth = await resolveAuthoritativeSubscriptionAsync(userId, userEmail, 'US');
+        if (ownedAuth.unavailable) {
+          return res.status(503).json({
+            error: 'STORE_UNAVAILABLE',
+            unavailable: true,
+            verificationUnavailable: true,
+            message: 'Subscription verification database is temporarily unavailable. Your existing entitlement is preserved — please try again shortly.',
+          });
+        }
         if (ownedAuth.record) {
           if (!ownedAuth.hasActiveSubscription) {
             const errInfo = formatInactiveLifecycleError(
@@ -10919,7 +11404,7 @@ Format cleanly in Markdown with bullet points:
 
       return res.json({
         received: true,
-        verificationMethod: sigResult.verificationMethod,
+        verificationMethod: 'hmac_sha256',
         eventId: result.eventId,
         eventType: result.eventType,
         handled: Boolean(result.updated),

@@ -470,7 +470,7 @@ export function assertFirestoreProductionConfigured(): {
     );
   }
   return {
-    projectId: getPlatformProjectId(),
+    projectId: validation.projectId || getPlatformProjectId(),
     databaseId: getPlatformDatabaseId(),
     storageBucket: getPlatformStorageBucket(),
   };
@@ -1024,9 +1024,74 @@ function createFirestorePlatformAdapter(): PersistentPlatformAdapter {
         const existing = wsSnap.exists ? (wsSnap.data() as DatabaseSchema & { updatedAt?: string }) : null;
 
         // Protect authoritative profile.subscription against accidental downgrades
-        let safeSub = options.authoritativeSubscription ?? existing?.profile?.subscription ?? null;
-        if (!options.authoritativeSubscription && subSnap.exists && existing?.profile?.subscription) {
-          safeSub = existing.profile.subscription;
+        let safeSub: Subscription | null = options.authoritativeSubscription ?? existing?.profile?.subscription ?? null;
+        if (!options.authoritativeSubscription && subSnap.exists) {
+          const subDoc = subSnap.data() as Record<string, any> | undefined;
+          const existingIsPremium =
+            String(existing?.profile?.subscription?.subscriptionStatus || '').toLowerCase() === 'premium' &&
+            Boolean(existing?.profile?.subscription?.expiryDate) &&
+            new Date(existing!.profile!.subscription!.expiryDate!).getTime() > Date.now();
+          if (existingIsPremium) {
+            safeSub = existing!.profile!.subscription;
+          } else if (subDoc) {
+            const docStatus = String(subDoc.subscriptionStatus || '').toLowerCase().trim();
+            const docPayStatus = String(subDoc.paymentStatus || '').toUpperCase().trim();
+            const docGateway = String(subDoc.paymentGateway || '').toLowerCase().trim();
+            const docExpMs = subDoc.expiryDate ? new Date(subDoc.expiryDate).getTime() : NaN;
+            const docRef = String(
+              subDoc.transactionId ||
+                subDoc.captureId ||
+                subDoc.orderId ||
+                subDoc.paypalSubscriptionId ||
+                subDoc.razorpaySubscriptionId ||
+                subDoc.microsoftStoreTransactionId ||
+                subDoc.microsoftStoreOrderId ||
+                subDoc.subscriptionId ||
+                ''
+            ).trim();
+            const docEntitled =
+              docGateway !== 'developer_simulation' &&
+              docGateway !== 'simulation' &&
+              (docStatus === 'active' || docStatus === 'cancelled') &&
+              !['REFUNDED', 'PARTIALLY_REFUNDED', 'REVERSED', 'DECLINED', 'VOIDED'].includes(docPayStatus) &&
+              docRef.length >= 3 &&
+              Number.isFinite(docExpMs) &&
+              docExpMs > Date.now();
+            if (docEntitled) {
+              safeSub = {
+                subscriptionRecordId: subDoc.subscriptionRecordId || null,
+                subscriptionStatus: 'premium',
+                status: docStatus === 'cancelled' ? 'cancelled' : 'active',
+                plan: subDoc.plan,
+                type: subDoc.plan,
+                paymentGateway: subDoc.paymentGateway,
+                paymentProvider: subDoc.paymentGateway,
+                billingType: subDoc.billingType || (subDoc.paypalSubscriptionId || subDoc.razorpaySubscriptionId ? 'recurring' : 'one_time'),
+                providerMode: subDoc.providerMode || null,
+                transactionId: subDoc.transactionId || docRef,
+                paymentId: subDoc.transactionId || docRef,
+                subscriptionId: subDoc.paypalSubscriptionId || subDoc.razorpaySubscriptionId || subDoc.subscriptionId || null,
+                paypalSubscriptionId: subDoc.paypalSubscriptionId || null,
+                razorpaySubscriptionId: subDoc.razorpaySubscriptionId || null,
+                microsoftStoreTransactionId: subDoc.microsoftStoreTransactionId || null,
+                microsoftStoreOrderId: subDoc.microsoftStoreOrderId || null,
+                orderId: subDoc.orderId || null,
+                captureId: subDoc.captureId || null,
+                billingPlanId: subDoc.billingPlanId || null,
+                payerId: subDoc.payerId || subDoc.providerCustomerId || null,
+                payerEmail: subDoc.payerEmail || null,
+                grossAmount: typeof subDoc.grossAmount === 'number' ? subDoc.grossAmount : null,
+                currency: subDoc.currency || null,
+                paymentStatus: subDoc.paymentStatus || null,
+                purchaseDate: subDoc.purchaseDate || null,
+                startDate: subDoc.startDate || subDoc.purchaseDate || null,
+                expiryDate: subDoc.expiryDate,
+                nextBillingDate: subDoc.nextBillingDate || null,
+                cancelledAt: subDoc.cancelledAt || null,
+                billingCountry: subDoc.billingCountry || 'US',
+              };
+            }
+          }
         }
 
         const merged = mergeWorkspaceStateNonDestructive(existing, incoming, {
